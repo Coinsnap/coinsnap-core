@@ -36,7 +36,7 @@ function wp_unslash($s) { return $s; }
 function _doing_it_wrong(...$a) { $GLOBALS['doing_wrong']++; }
 function do_action(...$a) {}
 function is_wp_error($x) { return $x instanceof WP_Error; }
-class WP_Error { public $m; function __construct($c = '', $m = '') { $this->m = $m; } }
+class WP_Error { public $c; public $m; function __construct($c = '', $m = '') { $this->c = $c; $this->m = $m; } function get_error_code() { return $this->c; } function get_error_message() { return $this->m; } }
 function wp_upload_dir() { return ['basedir' => $GLOBALS['UPLOADS']]; }
 function wp_mkdir_p($d) { return is_dir($d) || mkdir($d, 0777, true); }
 function wp_hash($s) { return hash_hmac('md5', $s, 'site-salt'); }
@@ -261,6 +261,38 @@ foreach (['coinsnap', 'btcpay'] as $prov) {
     $GLOBALS['http'] = [['GET', resp(401, ['error' => 'x'])]];
     t("$prov check_webhook 401 = false", false === $p->check_webhook());
 }
+// Coinsnap answers the list of a store without webhooks with 400 {"message":"No webhooks found."}, not 200 [].
+// That is "missing" (register a new one), and a first connection registers without asking for the list.
+reset_state();
+$GLOBALS['opts']['plugA_settings'] = ['coinsnap_api_key' => 'k', 'coinsnap_store_id' => 's'];
+$GLOBALS['opts']['plugA_webhook'] = ['coinsnap' => ['id' => 'W1', 'secret' => 'sec']];
+$GLOBALS['http'] = [['GET', resp(400, ['message' => 'No webhooks found.'])]];
+t('coinsnap check_webhook 400 "No webhooks found." = false (register)', false === (new CoinsnapProvider($A))->check_webhook());
+$GLOBALS['opts']['plugA_webhook'] = ['coinsnap' => ['id' => '', 'secret' => '']]; // after a secret rotation
+t('coinsnap check_webhook 400 with a forgotten webhook = false (register)', false === (new CoinsnapProvider($A))->check_webhook());
+unset($GLOBALS['opts']['plugA_webhook']);
+$GLOBALS['http_log'] = [];
+t('coinsnap check_webhook first connection = false (register)', false === (new CoinsnapProvider($A))->check_webhook());
+t('coinsnap check_webhook first connection does not ask for the list', [] === $GLOBALS['http_log']);
+$GLOBALS['http'] = [['POST', resp(200, ['id' => '7', 'secret' => 'NEW', 'url' => $hook, 'events' => ['New']])]];
+$r = (new CoinsnapProvider($A))->register_webhook();
+t('coinsnap register_webhook on an empty store returns id and secret', !isset($r['error']) && $r['result']['id'] === '7' && $r['result']['secret'] === 'NEW');
+
+// ---------- exchange rates: not needed for Coinsnap ----------
+reset_state();
+$GLOBALS['http_log'] = [];
+$r = \CoinsnapCore\Util\ExchangeRates::check_payment_data(0.0, 'EUR', 'coinsnap', 'calculation');
+t('rates down: the Coinsnap minimum amount is still known', true === $r['result'] && 0.01 === $r['min_value']);
+$r = \CoinsnapCore\Util\ExchangeRates::check_payment_data(5.0, 'SATS', 'coinsnap');
+t('rates down: a Coinsnap amount is accepted', true === $r['result']);
+$r = \CoinsnapCore\Util\ExchangeRates::check_payment_data(0.001, 'EUR', 'coinsnap');
+t('rates down: a Coinsnap amount under the minimum is still refused', false === $r['result'] && 'amountError' === $r['error']);
+$r = \CoinsnapCore\Util\ExchangeRates::check_payment_data(5.0, 'XYZ', 'coinsnap');
+t('rates down: an unsupported Coinsnap currency is still refused', false === $r['result'] && 'currencyError' === $r['error']);
+t('Coinsnap checks make no rates request', [] === $GLOBALS['http_log']);
+$r = \CoinsnapCore\Util\ExchangeRates::check_payment_data(5.0, 'EUR', 'lightning');
+t('rates down: BTCPay gets an error result', false === $r['result'] && 'ratesLoadingError' === $r['error']);
+t('BTCPay asks for rates once', 1 === count($GLOBALS['http_log']));
 
 // ---------- parse_webhook ----------
 function setup_api(array $routes) {
