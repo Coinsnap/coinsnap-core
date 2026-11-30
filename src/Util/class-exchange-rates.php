@@ -110,18 +110,23 @@ class ExchangeRates {
 	 * @return array { result: bool, error?: string, min_value?: float, rate?: float }
 	 */
 	public static function check_payment_data( float $amount, string $currency, string $provider = 'coinsnap', string $mode = 'invoice' ): array {
-		$rates = self::load_rates();
+		// Coinsnap converts the amount itself, so its check needs no exchange rates: a rates
+		// service that is slow, down or rate-limited must not delay or change a Coinsnap payment.
+		$rate = null;
+		if ( 'coinsnap' !== $provider ) {
+			$rates = self::load_rates();
 
-		if ( ! $rates['result'] ) {
-			return array( 'result' => false, 'error' => $rates['error'], 'min_value' => '' );
+			if ( ! $rates['result'] ) {
+				return array( 'result' => false, 'error' => $rates['error'], 'min_value' => '' );
+			}
+
+			$currency_lower = strtolower( $currency );
+			if ( ! isset( $rates['data'][ $currency_lower ] ) || $rates['data'][ $currency_lower ]['value'] <= 0 ) {
+				return array( 'result' => false, 'error' => 'currencyError', 'min_value' => '' );
+			}
+
+			$rate = 1 / $rates['data'][ $currency_lower ]['value'];
 		}
-
-		$currency_lower = strtolower( $currency );
-		if ( ! isset( $rates['data'][ $currency_lower ] ) || $rates['data'][ $currency_lower ]['value'] <= 0 ) {
-			return array( 'result' => false, 'error' => 'currencyError', 'min_value' => '' );
-		}
-
-		$rate = 1 / $rates['data'][ $currency_lower ]['value'];
 
 		// BTCPay on-chain or lightning.
 		if ( 'bitcoin' === $provider || 'lightning' === $provider ) {
