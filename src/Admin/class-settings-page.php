@@ -453,7 +453,7 @@ class SettingsPage {
 							/>
 							<label for="csc-provider-coinsnap">
 								<span class="csc-provider-icon">
-									<img src="<?php echo esc_url( COINSNAP_CORE_PLUGIN_URL . 'assets/img/coinsnap-icon.svg' ); ?>" alt="" />
+									<img src="<?php echo esc_url( coinsnap_core_active()['url'] . 'assets/img/coinsnap-icon.svg' ); ?>" alt="" />
 								</span>
 								Coinsnap
 							</label>
@@ -465,7 +465,7 @@ class SettingsPage {
 							/>
 							<label for="csc-provider-btcpay">
 								<span class="csc-provider-icon">
-									<img src="<?php echo esc_url( COINSNAP_CORE_PLUGIN_URL . 'assets/img/btcpay-icon.svg' ); ?>" alt="" />
+									<img src="<?php echo esc_url( coinsnap_core_active()['url'] . 'assets/img/btcpay-icon.svg' ); ?>" alt="" />
 								</span>
 								BTCPay Server
 							</label>

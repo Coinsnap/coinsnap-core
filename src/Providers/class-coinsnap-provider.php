@@ -154,8 +154,28 @@ class CoinsnapProvider implements PaymentProviderInterface {
 			return true; // Unknown, not missing: keep the stored webhook and secret.
 		}
 
-		$storeWebhooks = json_decode( wp_remote_retrieve_body( $res ), true );
-		if ( $code >= 200 && $code < 300 && is_array( $storeWebhooks ) ) {
+		$body          = (string) wp_remote_retrieve_body( $res );
+		$storeWebhooks = json_decode( $body, true );
+
+		// Guide 6.15: Coinsnap's reply for a store without webhooks is exactly 400 {"message":"No webhooks found."}.
+		if ( 400 === $code && is_array( $storeWebhooks ) && isset( $storeWebhooks['message'] ) && 'No webhooks found.' === $storeWebhooks['message'] ) {
+			return false;
+		}
+		if ( $code < 200 || $code >= 300 ) {
+			return true; // Not a readable list (401, 403, 429, other 4xx): unknown, not missing.
+		}
+
+		// A readable list: a JSON array (`{}` decodes to an empty array too, but is an object), every element an array with string id and url.
+		$readable = is_array( $storeWebhooks ) && '[' === substr( ltrim( $body ), 0, 1 );
+		if ( $readable ) {
+			foreach ( $storeWebhooks as $item ) {
+				if ( ! is_array( $item ) || ! isset( $item['id'], $item['url'] ) || ! is_string( $item['id'] ) || ! is_string( $item['url'] ) ) {
+					$readable = false;
+					break;
+				}
+			}
+		}
+		if ( $readable ) {
 
 			// Registered webhooks analysis.
 			foreach ( $storeWebhooks as $webhook ) {
@@ -186,7 +206,7 @@ class CoinsnapProvider implements PaymentProviderInterface {
 
 			return $webhookExists;
 		}
-		return false;
+		return true; // 2xx without a readable list: unknown, not missing.
 	}
 
 	/**

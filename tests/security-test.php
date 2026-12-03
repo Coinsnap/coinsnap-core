@@ -3,81 +3,10 @@
 // Usage: php tests/security-test.php [/path/to/coinsnap-core]
 declare(strict_types=1);
 if (PHP_SAPI !== 'cli') { exit; }
-error_reporting(-1);
-ini_set('display_errors', '1');
-set_error_handler(function ($no, $str, $file, $line) { throw new ErrorException($str, 0, $no, $file, $line); });
 
 $CORE = rtrim($argv[1] ?? dirname(__DIR__), '/');
-define('ABSPATH', '/tmp/wp/');
-define('DAY_IN_SECONDS', 86400);
-define('MINUTE_IN_SECONDS', 60);
-define('EP_ROOT', 64);
+require __DIR__ . '/stubs.php';
 
-// ---------- WP stubs ----------
-$GLOBALS['opts'] = []; $GLOBALS['trans'] = []; $GLOBALS['http'] = []; $GLOBALS['http_log'] = []; $GLOBALS['doing_wrong'] = 0;
-function get_option($k, $d = false) { return array_key_exists($k, $GLOBALS['opts']) ? $GLOBALS['opts'][$k] : $d; }
-function update_option($k, $v, $a = null) { $GLOBALS['opts'][$k] = $v; return true; }
-function delete_option($k) { unset($GLOBALS['opts'][$k]); return true; }
-function get_transient($k) { return $GLOBALS['trans'][$k] ?? false; }
-function set_transient($k, $v, $e = 0) { $GLOBALS['trans'][$k] = $v; return true; }
-function delete_transient($k) { unset($GLOBALS['trans'][$k]); return true; }
-function add_action(...$a) {} function add_filter(...$a) {}
-function plugin_dir_path($f) { return dirname($f) . '/'; }
-function plugin_dir_url($f) { return 'https://example.test/wp-content/plugins/coinsnap-core/'; }
-function __($s, $d = null) { return $s; }
-function esc_html__($s, $d = null) { return $s; }
-function get_home_url() { return 'https://shop.example.test'; }
-function home_url($p = '') { return 'https://shop.example.test/' . ltrim($p, '/'); }
-function wp_json_encode($v) { return json_encode($v); }
-function sanitize_text_field($s) { return trim(strip_tags((string) $s)); }
-function sanitize_url($s) { return trim((string) $s); }
-function esc_url_raw($s) { return trim((string) $s); }
-function wp_unslash($s) { return $s; }
-function _doing_it_wrong(...$a) { $GLOBALS['doing_wrong']++; }
-function do_action(...$a) {}
-function is_wp_error($x) { return $x instanceof WP_Error; }
-class WP_Error { public $c; public $m; function __construct($c = '', $m = '') { $this->c = $c; $this->m = $m; } function get_error_code() { return $this->c; } function get_error_message() { return $this->m; } }
-function wp_upload_dir() { return ['basedir' => $GLOBALS['UPLOADS']]; }
-function wp_mkdir_p($d) { return is_dir($d) || mkdir($d, 0777, true); }
-function wp_hash($s) { return hash_hmac('md5', $s, 'site-salt'); }
-function current_time($f) { return gmdate('Y-m-d H:i:s'); }
-// Fake HTTP: queue of responses matched by substring of "METHOD url"
-function wp_remote_request($url, $args = []) {
-    $GLOBALS['http_log'][] = ($args['method'] ?? 'GET') . ' ' . $url;
-    foreach ($GLOBALS['http'] as $i => [$match, $resp]) {
-        if (strpos(($args['method'] ?? 'GET') . ' ' . $url, $match) !== false) {
-            return is_callable($resp) ? $resp($url, $args) : $resp;
-        }
-    }
-    return new WP_Error('http', 'no route');
-}
-function wp_remote_retrieve_response_code($r) { return is_array($r) ? ($r['code'] ?? 0) : ''; }
-function wp_remote_retrieve_body($r) { return is_array($r) ? ($r['body'] ?? '') : ''; }
-function resp(int $code, $body) { return ['code' => $code, 'body' => is_string($body) ? $body : json_encode($body)]; }
-
-// Fake wpdb that understands the queries the core issues.
-class FakeWpdb {
-    public $prefix = 'wp_'; public $tables = []; // table => [invoice_id => status]
-    function prepare($q, ...$args) { foreach ($args as $a) { $q = preg_replace('/%s/', "'" . addslashes((string) $a) . "'", $q, 1); } return $q; }
-    function get_var($q) {
-        if (preg_match("/^SHOW TABLES LIKE '([^']+)'/", $q, $m)) { return isset($this->tables[$m[1]]) ? $m[1] : null; }
-        if (preg_match("/SELECT id FROM (\S+) WHERE payment_invoice_id = '([^']*)'/", $q, $m)) { return isset($this->tables[$m[1]][$m[2]]) ? '1' : null; }
-        throw new RuntimeException("unexpected get_var: $q");
-    }
-    function query($q) {
-        if (preg_match("/UPDATE (\S+) SET payment_status = 'paid' WHERE payment_invoice_id = '([^']*)' AND payment_status IN \('unpaid', 'failed'\)/", $q, $m)) {
-            $s = $this->tables[$m[1]][$m[2]] ?? null;
-            if ($s === 'unpaid' || $s === 'failed') { $this->tables[$m[1]][$m[2]] = 'paid'; return 1; }
-            return 0;
-        }
-        throw new RuntimeException("unexpected query: $q");
-    }
-}
-$GLOBALS['wpdb'] = new FakeWpdb();
-class FakeRequest { private $b; private $h; function __construct($b, $h) { $this->b = $b; $this->h = array_change_key_case($h); }
-    function get_body() { return $this->b; } function get_header($n) { return $this->h[strtolower($n)] ?? null; } }
-
-$GLOBALS['UPLOADS'] = sys_get_temp_dir() . '/core-test-uploads-' . getmypid();
 require $CORE . '/coinsnap-core.php';
 
 use CoinsnapCore\PluginInstance;
@@ -259,7 +188,8 @@ foreach (['coinsnap', 'btcpay'] as $prov) {
     $GLOBALS['http'] = [['GET', resp(200, [])]];
     t("$prov check_webhook missing = false", false === $p->check_webhook());
     $GLOBALS['http'] = [['GET', resp(401, ['error' => 'x'])]];
-    t("$prov check_webhook 401 = false", false === $p->check_webhook());
+    // 6.15: 401 is "could not be asked", not "missing" (was false until 1.2.0).
+    t("$prov check_webhook 401 = true (keep)", true === $p->check_webhook());
 }
 // Coinsnap answers the list of a store without webhooks with 400 {"message":"No webhooks found."}, not 200 [].
 // That is "missing" (register a new one), and a first connection registers without asking for the list.
@@ -277,6 +207,64 @@ t('coinsnap check_webhook first connection does not ask for the list', [] === $G
 $GLOBALS['http'] = [['POST', resp(200, ['id' => '7', 'secret' => 'NEW', 'url' => $hook, 'events' => ['New']])]];
 $r = (new CoinsnapProvider($A))->register_webhook();
 t('coinsnap register_webhook on an empty store returns id and secret', !isset($r['error']) && $r['result']['id'] === '7' && $r['result']['secret'] === 'NEW');
+
+// ---------- check_webhook: rule 6.15 ----------
+// Only a readable list without our webhook, or Coinsnap's exact 400 reply, means "register one".
+function cw615(string $prov, $answer) {
+    global $A;
+    reset_state();
+    $GLOBALS['opts']['plugA_settings'] = ['coinsnap_api_key' => 'k', 'coinsnap_store_id' => 's', 'btcpay_host' => 'https://btc.test', 'btcpay_api_key' => 'k', 'btcpay_store_id' => 's'];
+    $GLOBALS['opts']['plugA_webhook'] = [$prov => ['id' => 'wh1', 'secret' => 's']];
+    $GLOBALS['http'] = null === $answer ? [] : [['GET', $answer]];
+    $p   = $prov === 'btcpay' ? new BTCPayProvider($A) : new CoinsnapProvider($A);
+    $res = $p->check_webhook();
+    $bad = 0;
+    foreach ($GLOBALS['http_log'] as $e) { if (strpos($e, 'DELETE ') === 0 || strpos($e, 'POST ') === 0) { $bad++; } }
+    return [$res, 0 === $bad];
+}
+$hook615 = 'https://shop.example.test/wp-json/plugA/v1/webhook/';
+$cases615 = [
+    ['coinsnap', '400 No webhooks found.', resp(400, ['message' => 'No webhooks found.']), false],
+    ['coinsnap', '400 other message', resp(400, ['message' => 'Store not found']), true],
+    ['coinsnap', '400 not json', resp(400, 'not json'), true],
+    ['coinsnap', '401', resp(401, ['message' => 'Unauthorized']), true],
+    ['coinsnap', '403', resp(403, []), true],
+    ['coinsnap', '429', resp(429, []), true],
+    ['coinsnap', '404', resp(404, []), true],
+    ['coinsnap', '500', resp(500, []), true],
+    ['coinsnap', 'network error', null, true],
+    ['coinsnap', '200 empty list', resp(200, []), false],
+    ['coinsnap', '200 list with our webhook', resp(200, [['id' => 'wh1', 'url' => $hook615 . 'coinsnap']]), true],
+    ['btcpay', '401', resp(401, []), true],
+    ['btcpay', '400 No webhooks found. (not a BTCPay reply)', resp(400, ['message' => 'No webhooks found.']), true],
+    ['btcpay', '200 empty list', resp(200, []), false],
+    ['coinsnap', '200 not json', resp(200, 'not json'), true],
+    ['coinsnap', '200 empty body', resp(200, ''), true],
+    ['coinsnap', '200 object body', resp(200, ['message' => 'x']), true],
+    ['btcpay', '200 not json', resp(200, 'not json'), true],
+    ['btcpay', '200 empty body', resp(200, ''), true],
+    ['btcpay', '200 object body', resp(200, ['message' => 'x']), true],
+    ['coinsnap', '200 empty object {}', resp(200, '{}'), true],
+    ['btcpay', '200 empty object {}', resp(200, '{}'), true],
+    ['coinsnap', '200 empty object with whitespace', resp(200, " \n{ }"), true],
+    ['btcpay', '200 empty object with whitespace', resp(200, " \n{ }"), true],
+    ['coinsnap', '200 "[]" body', resp(200, '[]'), false],
+    ['btcpay', '200 "[]" body', resp(200, '[]'), false],
+    ['coinsnap', '200 "[]" body with whitespace', resp(200, "\n [ ] \n"), false],
+    ['btcpay', '200 "[]" body with whitespace', resp(200, "\n [ ] \n"), false],
+];
+foreach ($cases615 as [$prov, $label, $answer, $expect]) {
+    [$res, $clean] = cw615($prov, $answer);
+    t("6.15 $prov $label = " . ($expect ? 'true' : 'false'), $expect === $res);
+    if ($expect) { t("6.15 $prov $label: no DELETE or POST", $clean); }
+}
+// The matcher above is live: a readable list holding our URL under another id makes check_webhook() delete that webhook.
+foreach (['coinsnap', 'btcpay'] as $prov) {
+    [$res, $clean] = cw615($prov, resp(200, [['id' => 'other', 'url' => $hook615 . $prov]]));
+    t("6.15 $prov 200 list with our URL under another id = false", false === $res);
+    t("6.15 $prov 200 list with our URL under another id: the DELETE is seen", false === $clean);
+    t("6.15 $prov 200 list with our URL under another id: logged as DELETE", 1 === count(array_filter($GLOBALS['http_log'], function ($e) { return strpos($e, 'DELETE ') === 0 && substr($e, -strlen('/other')) === '/other'; })));
+}
 
 // ---------- exchange rates: not needed for Coinsnap ----------
 reset_state();
