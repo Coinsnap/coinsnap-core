@@ -207,7 +207,7 @@ final class InvoiceMetadata {
 			if ( is_int( $value ) ) {
 				return $value;
 			}
-			return ( is_string( $value ) && preg_match( '/^[0-9]{1,15}$/', $value ) ) ? (int) $value : null;
+			return ( is_string( $value ) && preg_match( '/^[0-9]{1,15}\z/', $value ) ) ? (int) $value : null;
 		}
 		if ( ! self::safe( $value ) ) {
 			return null;
@@ -216,8 +216,8 @@ final class InvoiceMetadata {
 			'checkoutLink'     => '#^https?://#i',
 			'paymentLink'      => '#^(https?://|lightning:|bitcoin:)#i',
 			'bip21'            => '#^bitcoin:#i',
-			'lightningInvoice' => '/^ln[a-z0-9]+$/i',
-			'onchainAddress'   => '/^[A-Za-z0-9]{14,100}$/',
+			'lightningInvoice' => '/^ln[a-z0-9]+\z/i',
+			'onchainAddress'   => '/^[A-Za-z0-9]{14,100}\z/',
 		);
 		return ( isset( $patterns[ $key ] ) && preg_match( $patterns[ $key ], $value ) ) ? $value : null;
 	}
@@ -229,7 +229,7 @@ final class InvoiceMetadata {
 	 * @return bool
 	 */
 	private static function safe( $value ): bool {
-		return is_string( $value ) && 1 === preg_match( '/^[^\x00-\x20\x7f\\\\"\'<>]+$/', $value );
+		return is_string( $value ) && 1 === preg_match( '/^[^\x00-\x20\x7f\\\\"\'<>]+\z/', $value );
 	}
 
 	/**

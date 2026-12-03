@@ -569,6 +569,28 @@ $GLOBALS['http'] = [['POST ', resp(200, ['id' => 'invC', 'checkoutLink' => 'http
 (new CoinsnapProvider($GLOBALS['A']))->create_invoice(42, 1500, 'EUR', ['with_details' => true]);
 t('wd ignored on Coinsnap: one request', 1 === count($GLOBALS['http_log']));
 
+// ---------- create_invoice: no trailing line break passes validation ----------
+$okv = ['checkoutLink' => 'https://pay.test/i/n', 'paymentLink' => 'lightning:lnbc1abc', 'bip21' => 'bitcoin:bc1qar0srrr7xfkvy5l643lydnw9re59gtzzwf5mdq?amount=0.001', 'lightningInvoice' => 'lnbc1abc', 'onchainAddress' => 'bc1qar0srrr7xfkvy5l643lydnw9re59gtzzwf5mdq', 'expiresAt' => '1712345678'];
+foreach ($okv as $k => $v) {
+    $d = capture_reply('coinsnap', array_merge(['id' => 'n', 'checkoutLink' => 'https://pay.test/i/n'], [$k => $v]))['details'];
+    t("rn $k valid value kept", array_key_exists($k, $d));
+    foreach (["\n", "\r\n"] as $tail) {
+        $d = capture_reply('coinsnap', array_merge(['id' => 'n', 'checkoutLink' => 'https://pay.test/i/n'], [$k => $v . $tail]))['details'] ?? [];
+        t("rn $k + " . json_encode($tail) . ' dropped', !array_key_exists($k, $d));
+    }
+}
+foreach (['lightningQR' => 'data:image/png;base64,AAA=', 'bip21QR' => 'https://pay.test/q.png', 'bitcoinQR' => 'https://pay.test/q.png'] as $k => $v) {
+    foreach (["\n", "\r\n"] as $tail) {
+        t("rn qrCodes.$k + " . json_encode($tail) . ' dropped', null === $qr([$k => $v . $tail]));
+    }
+}
+// BTCPay: the payment-methods GET carries the same auth header as the POST.
+$hdr = [];
+setup_api([]);
+$GLOBALS['http'] = [['POST ', function ($u, $a) use (&$hdr) { $hdr['POST'] = $a['headers']; return resp(200, ['id' => 'invH', 'checkoutLink' => 'https://pay.test/i/invH']); }], ['GET ', function ($u, $a) use (&$hdr) { $hdr['GET'] = $a['headers']; return resp(200, []); }]];
+(new BTCPayProvider($GLOBALS['A']))->create_invoice(42, 1500, 'EUR', ['with_details' => true]);
+t('wd GET carries the same headers as the POST', isset($hdr['GET'], $hdr['POST']) && $hdr['GET'] === $hdr['POST'] && strpos($hdr['GET']['Authorization'] ?? '', 'token ') === 0);
+
 // ---------- Logger ----------
 $lg = new Logger('plugZ-logs', 'plugZ.log', 'debug');
 $lg->error('ctx test', ['api_key' => 'K1', 'nested' => ['webhookSecret' => 'S1', 'Authorization' => 'token T1'], 'BTCPay-Sig' => 'sha256=abc', 'note' => 'fine']);
