@@ -22,6 +22,7 @@ If you've ever shipped a WordPress plugin that talks to a payment processor, you
 - [Hooks & Filters](#hooks--filters)
 - [Database Schema](#database-schema)
 - [Webhook Flow](#webhook-flow)
+- [Settings](#settings)
 - [BTCPay Authorization Flow](#btcpay-authorization-flow)
 - [FAQ](#faq)
 - [License](#license)
@@ -67,7 +68,7 @@ Coinsnap Core is **bundled inside** your plugin, not installed from the WordPres
 ```json
 {
   "repositories": [ { "type": "vcs", "url": "https://github.com/Coinsnap/coinsnap-core" } ],
-  "require": { "coinsnap/coinsnap-core": "1.2.0" }
+  "require": { "coinsnap/coinsnap-core": "1.3.0" }
 }
 ```
 
@@ -153,6 +154,32 @@ add_action( 'plugins_loaded', function () {
 
 That's it. No custom API client, no curl, no settings page to build.
 
+### Invoice options and payment details
+
+`create_invoice()` also takes these optional `$invoice_data` keys (1.3.0 and later). A plugin that passes none of them sends the same single request as before.
+
+- `redirect_url` — where the checkout sends the buyer after paying. It is sent only when its host is the host of `home_url()` and its scheme is https or the scheme of `home_url()`; any other URL is left out, so a payment page never sends the buyer to another site.
+- `redirect_automatically` — bool; `true` by default when a URL is sent.
+- `with_details` — BTCPay Server only: `true` sends one more request (`GET …/invoices/{id}/payment-methods`) for the Lightning invoice, payment link, BIP21 and on-chain address. A failure of that request does not fail the invoice.
+
+On success the result has `invoice_id`, `payment_url` and `details`. `details` holds those of `lightningInvoice`, `onchainAddress`, `bip21`, `qrCodes` (`lightningQR`, `bip21QR`, `bitcoinQR`), `paymentLink`, `checkoutLink` and `expiresAt` (an int) that the server's reply contains and that pass core's validation; a value that does not have the expected format is left out. Validation is not escaping: escape every value for the place where you print it.
+
+```php
+$invoice = $provider->create_invoice( 42, 1500, 'EUR', array(
+    'order_id'               => '1234',
+    'redirect_url'           => home_url( '/thank-you/' ),
+    'redirect_automatically' => true,
+    'with_details'           => true, // BTCPay Server only; ignored by Coinsnap
+) );
+$details = $invoice['details'] ?? array();
+if ( isset( $details['lightningInvoice'] ) ) {
+    echo '<code>' . esc_html( $details['lightningInvoice'] ) . '</code>';
+}
+if ( isset( $details['qrCodes']['lightningQR'] ) ) {
+    echo '<img src="' . esc_url( $details['qrCodes']['lightningQR'], array( 'https', 'data' ) ) . '" alt="">';
+}
+```
+
 ---
 
 ## Architecture
@@ -202,6 +229,8 @@ your-plugin/
 | `CoinsnapCore\Auth\BTCPayAuthorizer` | Builds authorization URLs and registers the callback endpoint. |
 | `CoinsnapCore\Database\PaymentTable` | Creates/updates the payment table via `dbDelta`. |
 | `CoinsnapCore\Rest\WebhookHelper` | Signature verification + webhook parsing for your REST routes. |
+| `CoinsnapCore\Webhook\Registrar` | Creates or updates your plugin's webhook at the provider and keeps its secret (`ensure()`). |
+| `CoinsnapCore\Webhook\InvoiceCheck` | Amount records of created invoices; `purge()` of old ones, `delete_all()` for uninstall. |
 
 ---
 
@@ -237,6 +266,7 @@ use CoinsnapCore\Admin\AjaxHandlers;
 use CoinsnapCore\Auth\BTCPayAuthorizer;
 use CoinsnapCore\Database\PaymentTable;
 use CoinsnapCore\Rest\WebhookHelper;
+use CoinsnapCore\Webhook\Registrar;
 
 class My_Bitcoin_Checkout {
 
@@ -261,6 +291,7 @@ class My_Bitcoin_Checkout {
             'source_column'            => 'form_id',
             'log_dir_name'             => 'mbc-logs',
             'log_file_name'            => 'mbc.log',
+            'webhook_events'           => array( 'New', 'Expired', 'Settled', 'Processing' ), // the default
             'plugin_icon_url'          => MBC_PLUGIN_URL . 'assets/img/icon.svg',
             'help_links' => array(
                 array( 'url' => 'https://example.com/docs',    'label' => 'Documentation' ),
@@ -318,7 +349,7 @@ class My_Bitcoin_Checkout {
             'dashicons-money-alt',
             58
         );
-        add_submenu_page(
+        $settings_hook = add_submenu_page(
             'mbc',
             __( 'Settings', 'my-bitcoin-checkout' ),
             __( 'Settings', 'my-bitcoin-checkout' ),
@@ -326,9 +357,27 @@ class My_Bitcoin_Checkout {
             'mbc-settings',
             function () { SettingsPage::render_page_for( $this->core ); }
         );
+        // Connect the webhook when an administrator opens the settings page. Registering replaces the
+        // secret, so ensure() runs only for a user with manage_options; it checks nothing itself.
+        add_action( 'load-' . $settings_hook, array( $this, 'connect_webhook' ) );
+    }
+
+    public function connect_webhook(): void {
+        if ( ! current_user_can( 'manage_options' ) || ! SettingsPage::is_configured( $this->core ) ) {
+            return;
+        }
+        // Lists the provider's webhooks; creates or updates this plugin's one only when needed,
+        // and saves id, secret, url and store_id under webhook_key. Never deletes anything.
+        $result = Registrar::ensure( $this->core );
+        if ( ! $result['ok'] ) {
+            add_action( 'admin_notices', function () use ( $result ) {
+                echo '<div class="notice notice-error"><p>' . esc_html( 'Webhook not connected: ' . $result['reason'] ) . '</p></div>';
+            } );
+        }
     }
 
     public function register_rest_routes(): void {
+        // The route Registrar::url( $this->core, 'coinsnap' ) points to: {rest_namespace}/webhook/{provider}.
         register_rest_route( $this->core->rest_namespace(), '/webhook/coinsnap', array(
             'methods'             => 'POST',
             // Public on purpose, but nothing runs unless the signature is valid. Rejections are logged.
@@ -382,6 +431,25 @@ register_activation_hook( __FILE__, function () {
         update_option( 'mbc_activation_pending', 1 );
     }
 } );
+```
+
+On uninstall, remove the amount records core keeps for your invoices. `uninstall.php` runs after the other active plugins have loaded, possibly on an older core copy than yours, so check that the method exists:
+
+```php
+<?php
+// uninstall.php
+if ( ! defined( 'WP_UNINSTALL_PLUGIN' ) ) exit;
+
+require_once __DIR__ . '/vendor/coinsnap/coinsnap-core/coinsnap-core.php';
+
+if ( function_exists( 'coinsnap_core_usable' ) && coinsnap_core_usable()
+    && method_exists( '\CoinsnapCore\Webhook\InvoiceCheck', 'delete_all' ) ) {
+    // Same option_key and table_suffix as in make_core(): they name the records and the payment table.
+    $core = new \CoinsnapCore\PluginInstance( array( 'option_key' => 'mbc_settings', 'table_suffix' => 'mbc_payments' ) );
+    \CoinsnapCore\Webhook\InvoiceCheck::delete_all( $core ); // records, their index and the scan cursor
+}
+delete_option( 'mbc_settings' );
+delete_option( 'mbc_webhook' );
 ```
 
 That's a complete plugin skeleton. Everything that's not specific to your product comes from `coinsnap-core`.
@@ -501,7 +569,31 @@ CREATE TABLE {prefix}{table_suffix} (
 5. `WebhookHelper::parse_webhook( 'coinsnap', $data, $instance )` returns `{ invoice_id, paid, retry, type, metadata }`. `paid` comes from the payment server's API (settled, created by this plugin, matching the amount it asked for); without `$instance` it is always `false`. `metadata` is the raw request body and must not be trusted.
 6. If `retry` is true, reply 503 so the webhook is sent again. Otherwise, if `paid`, call `PaymentTable::mark_paid_once( $instance, $invoice_id )` and fulfil only when it returns `true`; reply 200.
 
-Webhook **registration** is up to the consuming plugin, from an admin action (capability and nonce checked first) or admin page load, never from a visitor's request: call the provider's `check_webhook()` / `register_webhook()`. `check_webhook()` returns `false` (register a new webhook) only when no webhook is stored, the connection settings are incomplete, Coinsnap answers `400` with the message `No webhooks found.`, or the server returns a readable list of webhooks (a JSON array) without the stored one. Every other answer returns `true` and keeps the stored webhook and its secret: a network error, 5xx, 401, 403, 429, any other 4xx, and a 2xx answer that is not a readable list (for example `{}` or a JSON object). So a server that could not be asked never makes a plugin replace a working webhook and its secret (guide rule 6.15). Store the returned webhook id and secret under the instance's `webhook_key` option. Use a `webhook_key` unique to your plugin; another Coinsnap plugin using the same option name would overwrite your secret.
+Webhook **registration**: call `Registrar::ensure( $instance )` (1.3.0 and later) from an admin action (capability and nonce checked first) or an admin page load, only on a request by a user with `manage_options`, never from a visitor's request. Registering replaces the secret, and `ensure()` does not check the capability itself (so cron or CLI code can decide for itself). The BTCPay "Connect" wizard calls it on its own.
+
+```php
+if ( current_user_can( 'manage_options' ) ) {
+    $result = Registrar::ensure( $instance );        // or ensure( $instance, true ) to replace the secret
+    // $result: [ 'ok' => bool, 'changed' => bool, 'reason' => string, 'status' => int ]
+    // Registrar::last_error( $instance ) keeps the reason of the last failure for a day.
+}
+```
+
+`ensure()` reads the provider's webhook list. When this plugin's webhook for `Registrar::url( $instance, $provider )` is listed and the saved record names it, nothing changes (`changed` false). Otherwise it updates that webhook (PUT), or moves the plugin's own webhook from an older URL after a site URL change, or creates one (POST), with a new secret, and saves `[ $provider => [ id, secret, url, store_id ] ]` under the instance's `webhook_key` option (not autoloaded). A list that cannot be read (network error, 5xx, 401, 403, 429, any other 4xx, a 2xx answer that is not a JSON array) or a refused write never creates, updates or saves anything (guide rule 6.15); `reason` then says why (`API unavailable`, `refused`, `not configured`, or the provider's message as plain text, at most 200 characters, never containing a secret or the API key). The events come from the `webhook_events` config key (default `New`, `Expired`, `Settled`, `Processing`, in Coinsnap's names; BTCPay Server gets `InvoiceCreated` for `New` and `Invoice<Name>` for the others). Use a `webhook_key` unique to your plugin; another Coinsnap plugin using the same option name would overwrite your secret. `check_request()` refuses a webhook when the saved record belongs to another store than the one in the settings.
+
+Plugins written for 1.2.0 and older call the provider's `check_webhook()` / `register_webhook()` and save the secret themselves; those methods are unchanged. A plugin that adopts `ensure()` stops calling them.
+
+`ensure()` also runs `InvoiceCheck::purge( $instance )` at most once a day: it removes amount records older than 90 days (unpaid invoices' records are kept 365 days), with bounded work per run.
+
+---
+
+## Settings
+
+`SettingsPage::register_for()` registers the option with `sanitize_for()` as its sanitize callback (1.3.0 and later):
+
+- Keys the form did not send keep their stored values; an empty API key field keeps the stored key.
+- BTCPay host, store ID and API key change together. A BTCPay key typed into the form is checked with the server (`GET /api/v1/api-keys/current`) when it or the host differs from the stored one, by the same rule as the "Connect" wizard (`BTCPayAuthorizer::acceptable_key_store()`). If the key has more rights than the plugin needs, not the ones it needs, belongs to another store than the one set, or the server cannot be reached, none of the three changes and a settings error says why; the form's other fields are saved. A new host without a key drops the stored key; it is never sent to the new host.
+- `SettingsPage::update_settings_for()` in an admin request runs the same callback: with a changed `btcpay_host` and the stored key kept, that key is sent to the new host to be checked. Clear `btcpay_api_key` in the data if it must not be.
 
 ---
 
@@ -510,7 +602,7 @@ Webhook **registration** is up to the consuming plugin, from an admin action (ca
 1. Admin enters their BTCPay server URL on the settings page and clicks "Authorize".
 2. JS calls the `mbc_btcpay_url` AJAX action → `AjaxHandlers::handle_btcpay_url()` builds the `/api-keys/authorize` URL with the required permissions and a redirect back to your site.
 3. Admin clicks through on BTCPay's site, approves the requested permissions, and is redirected to `{site}/?{btcpay_callback_endpoint}=1` with the new API key in the POST body.
-4. `BTCPayAuthorizer::register_callback( $instance )` handles the redirect, merges `btcpay_api_key` and `btcpay_store_id` into your plugin's options, and bounces back to the settings page.
+4. `BTCPayAuthorizer::register_callback( $instance )` handles the redirect, merges `btcpay_api_key` and `btcpay_store_id` into your plugin's options, connects the webhook with `Registrar::ensure( $instance, true )` (1.3.0 and later), and bounces back to the settings page.
 
 Required BTCPay permissions (set in `BTCPayAuthorizer::REQUIRED_PERMISSIONS`):
 

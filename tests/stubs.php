@@ -49,11 +49,11 @@ function wp_upload_dir() { return ['basedir' => $GLOBALS['UPLOADS']]; }
 function wp_mkdir_p($d) { return is_dir($d) || mkdir($d, 0777, true); }
 function wp_hash($s) { return hash_hmac('md5', $s, 'site-salt'); }
 function current_time($f) { return gmdate('Y-m-d H:i:s'); }
-// Fake HTTP: queue of responses matched by substring of "METHOD url"
+// Fake HTTP: queue of responses matched by substring of "METHOD url"; '' matches every request (strpos() warns on it in PHP 7.4)
 function wp_remote_request($url, $args = []) {
     $GLOBALS['http_log'][] = ($args['method'] ?? 'GET') . ' ' . $url;
     foreach ($GLOBALS['http'] as $i => [$match, $resp]) {
-        if (strpos(($args['method'] ?? 'GET') . ' ' . $url, $match) !== false) {
+        if ('' === $match || strpos(($args['method'] ?? 'GET') . ' ' . $url, $match) !== false) {
             return is_callable($resp) ? $resp($url, $args) : $resp;
         }
     }
