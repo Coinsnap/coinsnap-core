@@ -1421,13 +1421,19 @@ t('ss hook: provider and BTCPay store change keep the record', $record === get_o
 $GLOBALS['opts']['plugR_settings'] = SettingsPage::sanitize_for($R, ['payment_provider' => 'coinsnap']);
 t('ss hook: ensure() reconnects', true === Registrar::ensure($R)['ok'] && Registrar::is_connected($R) && 'STORE_C' === rec('coinsnap')['store_id']);
 
-// The "Connect" wizard: a working key is saved, then the webhook is connected with force.
+// The "Connect" wizard: a working key is saved, then the webhook is connected (not forced).
 $hook_b = Registrar::url($R, 'btcpay');
 function wizard(PluginInstance $inst, array $routes, string $key = 'btk_WIZ'): string {
+    $GLOBALS['trans'][BTCPayAuthorizer::state_key('ST1')] = 'https://btc.test';
+    return wizard_call($inst, $routes, 'ST1', $key);
+}
+// The real callback closure, with $state as ?state= (null: no state parameter); nothing is seeded.
+function wizard_call(PluginInstance $inst, array $routes, ?string $state, string $key = 'btk_WIZ'): string {
     $GLOBALS['http'] = $routes;
     $GLOBALS['http_log'] = [];
-    $GLOBALS['trans'][BTCPayAuthorizer::state_key('ST1')] = 'https://btc.test';
-    $_GET['state'] = 'ST1'; $_POST['apiKey'] = $key;
+    unset($_GET['state']);
+    if (null !== $state) { $_GET['state'] = $state; }
+    $_POST['apiKey'] = $key;
     $GLOBALS['wp_query'] = (object) ['query_vars' => [$inst->get('btcpay_callback_endpoint') => true]];
     $GLOBALS['actions']['template_redirect'] = [];
     BTCPayAuthorizer::register_callback($inst);
@@ -1439,12 +1445,12 @@ function wizard(PluginInstance $inst, array $routes, string $key = 'btk_WIZ'): s
 function wiz_routes($perms, $write, array $list): array {
     $GLOBALS['sent'] = [];
     $capture = function ($url, $args) use ($write) { $b = json_decode($args['body'] ?? 'null', true); $GLOBALS['sent'][] = ['method' => $args['method'], 'body' => $b]; if (is_array($b) && isset($b['secret'])) { $GLOBALS['reg_secrets'][] = $b['secret']; } return $write; };
-    return [['GET https://btc.test/api/v1/stores/STORE_B/webhooks', resp(200, $list)], ['POST https://btc.test/api/v1/stores/STORE_B/webhooks', $capture], ['PUT https://btc.test/api/v1/stores/STORE_B/webhooks', $capture],
+    return [['GET https://btc.test/api/v1/stores/STORE_B/webhooks', resp(200, $list)], ['POST https://btc.test/api/v1/stores/STORE_B/webhooks', $capture], ['PUT https://btc.test/api/v1/stores/STORE_B/webhooks', $capture], ['DELETE https://btc.test/api/v1/stores/STORE_B/webhooks', resp(200, [])],
             ['GET https://btc.test/api/v1/stores', resp(200, [['id' => 'STORE_B']])], ['GET https://btc.test/api/v1/api-keys/current', resp(200, ['permissions' => $perms])]];
 }
 $old_secret = str_repeat('ab', 32);
 $GLOBALS['reg_secrets'][] = $old_secret;
-// The webhook is already there and the record matches: only force makes ensure() replace the secret.
+// The webhook is already there and the record matches: the wizard does not force, nothing is written to the provider.
 reset_state();
 $GLOBALS['opts']['plugR_settings'] = ['payment_provider' => 'coinsnap', 'log_level' => 'debug'];
 $GLOBALS['opts']['plugR_webhook'] = ['btcpay' => ['id' => 'WH1', 'secret' => $old_secret, 'url' => $hook_b, 'store_id' => 'STORE_B']];
@@ -1453,14 +1459,15 @@ $st = $GLOBALS['opts']['plugR_settings'];
 t('wiz: ends with the redirect to the settings', 'redirect https://shop.example.test/wp-admin/admin.php?page=plugR-settings' === $ended);
 t('wiz: key, store and provider saved', 'btk_WIZ' === $st['btcpay_api_key'] && 'STORE_B' === $st['btcpay_store_id'] && 'btcpay' === $st['payment_provider'] && 'https://btc.test' === $st['btcpay_host']);
 t('wiz: ensure() called once (one webhook list read)', 1 === starts('GET https://btc.test/api/v1/stores/STORE_B/webhooks'));
-t('wiz: with force: the matching webhook is updated', 1 === starts('PUT https://btc.test/api/v1/stores/STORE_B/webhooks/WH1') && 0 === starts('POST '));
-t('wiz: record saved with a new secret', is_secret(rec('btcpay')['secret'] ?? null) && $old_secret !== rec('btcpay')['secret'] && 'STORE_B' === rec('btcpay')['store_id'] && Registrar::is_connected($R));
+t('wiz: not forced: the matching webhook is left alone (no PUT, POST or DELETE)', 0 === starts('PUT ') && 0 === starts('POST ') && 0 === starts('DELETE '));
+t('wiz: record and its secret kept', $old_secret === (rec('btcpay')['secret'] ?? null) && 'WH1' === rec('btcpay')['id'] && 'STORE_B' === rec('btcpay')['store_id'] && Registrar::is_connected($R));
 t('wiz: no error', '' === Registrar::last_error($R));
 // No webhook yet: one is created.
 reset_state();
 $GLOBALS['opts']['plugR_settings'] = ['log_level' => 'debug'];
 wizard($R, wiz_routes(perms('STORE_B'), resp(200, ['id' => 'WH9']), []));
 t('wiz: no webhook yet, one is created', 1 === starts('POST https://btc.test/api/v1/stores/STORE_B/webhooks') && 'WH9' === (rec('btcpay')['id'] ?? null) && Registrar::is_connected($R));
+t('wiz: no webhook yet: exactly one POST, no PUT, no DELETE', 1 === starts('POST ') && 0 === starts('PUT ') && 0 === starts('DELETE '));
 // The provider refuses the webhook: the key stays saved, the reason is kept.
 reset_state();
 $GLOBALS['opts']['plugR_settings'] = ['log_level' => 'debug'];
@@ -1476,6 +1483,40 @@ $GLOBALS['opts']['plugR_settings'] = ['log_level' => 'debug'];
 $ended = wizard($R, wiz_routes(perms('STORE_B', ['btcpay.store.cancreatenonapprovedpullpayments:STORE_B']), resp(200, ['id' => 'WH9']), []));
 t('wiz bad key: redirect, nothing saved', 0 === strpos($ended, 'redirect ') && !isset($GLOBALS['opts']['plugR_settings']['btcpay_api_key']));
 t('wiz bad key: permissions asked, no webhook request', 1 === starts('GET https://btc.test/api/v1/api-keys/current') && 0 === starts('GET https://btc.test/api/v1/stores/STORE_B/webhooks') && 0 === starts('POST ') && 0 === starts('PUT '));
+// The one-time state is the only gate on this webhook-changing request: missing, unknown or reused → 403,
+// no request to any server, no settings change, Registrar::ensure() not reached.
+$gate_routes = function () { return wiz_routes(perms('STORE_B'), resp(200, ['id' => 'WHG']), []); };
+// [state sent, preparation run before the measured call]
+$gate_cases = [
+    'missing state' => [null, null],
+    'empty state' => ['', null],
+    'unknown state' => ['NOPE1', null],
+    'state presented a second time' => ['ST2', function () use ($gate_routes) {
+        $GLOBALS['trans'][BTCPayAuthorizer::state_key('ST2')] = 'https://btc.test';
+        $first = wizard_call($GLOBALS['R'], $gate_routes(), 'ST2', 'btk_FIRST');
+        t('wiz state, second time: the first presentation was accepted', 0 === strpos($first, 'redirect ') && 'btk_FIRST' === ($GLOBALS['opts']['plugR_settings']['btcpay_api_key'] ?? null));
+        unset($GLOBALS['trans']['plugR_inv_purged'], $GLOBALS['trans']['plugR_webhook_error']);
+    }],
+];
+foreach ($gate_cases as $label => [$state, $prepare]) {
+    reset_state();
+    $GLOBALS['opts']['plugR_settings'] = ['log_level' => 'debug'];
+    $GLOBALS['opts']['plugR_webhook'] = ['btcpay' => ['id' => 'WH1', 'secret' => $old_secret, 'url' => $hook_b, 'store_id' => 'STORE_B']];
+    if (null !== $prepare) { $prepare(); }
+    $before = $GLOBALS['opts'];
+    $ended = wizard_call($R, $gate_routes(), $state);
+    t("wiz state, $label: 403", 'status 403' === $ended);
+    t("wiz state, $label: no HTTP request", [] === $GLOBALS['http_log']);
+    t("wiz state, $label: no settings or record change", $before === $GLOBALS['opts']);
+    t("wiz state, $label: Registrar::ensure() not reached", !isset($GLOBALS['trans']['plugR_inv_purged']) && !isset($GLOBALS['trans']['plugR_webhook_error']));
+}
+// A valid state is accepted once: deleted on its first presentation.
+reset_state();
+$GLOBALS['opts']['plugR_settings'] = ['log_level' => 'debug'];
+$GLOBALS['trans'][BTCPayAuthorizer::state_key('ST3')] = 'https://btc.test';
+$ended = wizard_call($R, wiz_routes(perms('STORE_B'), resp(200, ['id' => 'WHG']), []), 'ST3');
+t('wiz state valid: accepted (redirect, key saved, webhook created)', 0 === strpos($ended, 'redirect ') && 'btk_WIZ' === ($GLOBALS['opts']['plugR_settings']['btcpay_api_key'] ?? null) && 1 === starts('POST '));
+t('wiz state valid: deleted on first presentation', !isset($GLOBALS['trans'][BTCPayAuthorizer::state_key('ST3')]));
 reg_clear_logs();
 $leak = false;
 foreach (array_merge($GLOBALS['reg_secrets'], ['btk_WIZ', 'btk_NEWKEY', 'btk_OLDKEY']) as $sec) { if (is_string($sec) && strlen($sec) >= 7 && strpos($GLOBALS['reg_log'], $sec) !== false) { $leak = true; } }

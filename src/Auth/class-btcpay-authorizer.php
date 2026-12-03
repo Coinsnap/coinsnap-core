@@ -205,9 +205,11 @@ class BTCPayAuthorizer {
 					'payment_provider' => 'btcpay',
 				)
 			);
-			// Connect the webhook with a new secret. The one-time state above was handed out only to a user
-			// with manage_options (see AjaxHandlers). A failure keeps the saved key; Registrar::last_error() says why.
-			\CoinsnapCore\Webhook\Registrar::ensure( $instance, true );
+			// Connect the webhook, not forced: a webhook of ours that the saved record already names is left
+			// alone (core serves every plugin on the site, also those that never adopted the Registrar).
+			// The one-time state above was handed out only to a user with manage_options (see AjaxHandlers).
+			// A failure keeps the saved key; Registrar::last_error() says why.
+			\CoinsnapCore\Webhook\Registrar::ensure( $instance );
 		}
 
 		wp_redirect( $settings_url ); // phpcs:ignore WordPress.Security.SafeRedirect.wp_redirect_wp_redirect
