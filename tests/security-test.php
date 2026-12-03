@@ -23,7 +23,7 @@ use CoinsnapCore\Webhook\Registrar;
 
 $pass = 0; $fail = 0;
 function t(string $name, bool $ok) { global $pass, $fail; if ($ok) { $pass++; } else { $fail++; echo "FAIL: $name\n"; } }
-function reset_state() { $GLOBALS['opts'] = []; $GLOBALS['trans'] = []; $GLOBALS['http'] = []; $GLOBALS['http_log'] = []; $GLOBALS['wpdb']->tables = []; $GLOBALS['wpdb']->created = []; $GLOBALS['wpdb']->throw_on = ''; }
+function reset_state() { $GLOBALS['opts'] = []; $GLOBALS['trans'] = []; $GLOBALS['http'] = []; $GLOBALS['http_log'] = []; $GLOBALS['wpdb']->tables = []; $GLOBALS['wpdb']->created = []; $GLOBALS['wpdb']->throw_on = ''; $GLOBALS['wpdb']->log = []; }
 function log_text(PluginInstance $i) { $d = $GLOBALS['UPLOADS'] . '/' . $i->get('log_dir_name'); $s = ''; foreach (glob($d . '/*.log') ?: [] as $f) { $s .= file_get_contents($f); } return $s; }
 function clear_logs(PluginInstance $i) { foreach (glob($GLOBALS['UPLOADS'] . '/' . $i->get('log_dir_name') . '/*.log') ?: [] as $f) { unlink($f); } }
 function csig($secret, $body, $t) { return 't=' . $t . ',v1=' . hash_hmac('sha256', $t . '.' . $body, $secret); }
@@ -147,6 +147,7 @@ t('mpo unknown id false', !PaymentTable::mark_paid_once($A, 'nope'));
 reset_state();
 function rkey(PluginInstance $i, string $id) { return 'coinsnap_core_inv_' . md5($i->option_key() . '|' . $id); }
 function ikey(PluginInstance $i) { return 'coinsnap_core_inv_index_' . md5($i->option_key()); }
+function ckey(PluginInstance $i) { return 'coinsnap_core_inv_legacy_' . md5($i->option_key()); }
 // A record (and index entry) written $days ago; $legacy: as 1.1.x/1.2.0 wrote it, without 't' and not indexed.
 function old_record(PluginInstance $i, string $id, int $days, bool $legacy = false) {
     $t = time() - $days * DAY_IN_SECONDS;
@@ -192,7 +193,7 @@ t('cu purge: 10 days old: kept', is_array(get_option(rkey($A, 'recent'))) && iss
 t('cu purge: 100 days old, row failed: deleted', false === get_option(rkey($A, 'failed')));
 t('cu purge: 100 days old, no row: deleted', false === get_option(rkey($A, 'norow')) && !isset($ix['norow']));
 t('cu purge: without t, records_since 100 days ago, row paid: deleted', false === get_option(rkey($A, 'lpaid')));
-t('cu purge: without t, row unpaid: kept', is_array(get_option(rkey($A, 'lopen'))));
+t('cu purge: without t, row unpaid 100 days old: kept, cursor past it', is_array(get_option(rkey($A, 'lopen'))) && 'done' === get_option(ckey($A)));
 t('cu purge: without t, row 10 days old: kept', is_array(get_option(rkey($A, 'lrecent'))));
 t('cu purge: record 1 day old, row 100 days old: kept', is_array(get_option(rkey($A, 'fresh'))) && isset($ix['fresh']));
 t('cu purge: returns how many were deleted', 4 === $n);
@@ -200,7 +201,7 @@ t('cu purge: plugin B records and index untouched', $before_B === array_intersec
 t('cu purge: second run deletes nothing', 0 === InvoiceCheck::purge($A, 90));
 t('cu purge: open invoice still paid with a matching Settled invoice', InvoiceCheck::is_paid($A, 'open', $inv, false));
 t('cu purge: open invoice still refused with a wrong amount', !InvoiceCheck::is_paid($A, 'open', ['fiatAmount' => 9] + $inv, false));
-t('cu purge: unpaid row protects whatever the age', 2 === InvoiceCheck::purge($A, 5) && false === get_option(rkey($A, 'recent')) && is_array(get_option(rkey($A, 'open'))) && is_array(get_option(rkey($A, 'lopen'))));
+t('cu purge: unpaid under 365 days protected whatever $days; legacy rows not walked again', 1 === InvoiceCheck::purge($A, 5) && false === get_option(rkey($A, 'recent')) && is_array(get_option(rkey($A, 'open'))) && is_array(get_option(rkey($A, 'lopen'))) && is_array(get_option(rkey($A, 'lrecent'))));
 t('cu purge: paid invoice without record: what is_paid answers for no record', !InvoiceCheck::is_paid($A, 'paid', $inv, false));
 t('cu purge: B still paid', InvoiceCheck::is_paid($B, 'paid', $inv, false));
 
@@ -243,13 +244,116 @@ old_record($A, 'd4', 5);
 $GLOBALS['wpdb']->tables[$tbl]['d5'] = 'paid'; // row without a record
 foreach (['d1', 'd2', 'd3'] as $id) { old_record($B, $id, 1, 'd3' === $id); old_row($tblB, $id, 'unpaid', 1); }
 $GLOBALS['opts']['coinsnap_core_records_since'] = time();
+$GLOBALS['opts'][ckey($A)] = 3; $GLOBALS['opts'][ckey($B)] = 'done';
 $n = InvoiceCheck::delete_all($A);
 $left = array_keys(array_filter($GLOBALS['opts'], function ($k) { return strpos($k, 'coinsnap_core_inv_') === 0; }, ARRAY_FILTER_USE_KEY));
-sort($left); $want = [rkey($B, 'd1'), rkey($B, 'd2'), rkey($B, 'd3'), ikey($B)]; sort($want);
+sort($left); $want = [rkey($B, 'd1'), rkey($B, 'd2'), rkey($B, 'd3'), ikey($B), ckey($B)]; sort($want);
 t('cu delete_all: none of this plugin\'s records or index remain, the other plugin\'s do', $want === $left);
 t('cu delete_all: returns the records removed', 4 === $n);
+t('cu delete_all: cursor option removed', false === get_option(ckey($A)) && 'done' === get_option(ckey($B)));
 t('cu delete_all: other options untouched', isset($GLOBALS['opts']['coinsnap_core_records_since']));
 t('cu delete_all: again removes nothing', 0 === InvoiceCheck::delete_all($A));
+
+// ---------- InvoiceCheck: clean-up stays bounded ----------
+// Every query purge() sends to a payment table is bounded by a LIMIT or an IN list of at most 200 ids.
+function table_queries(string $tbl): array { return array_values(array_filter($GLOBALS['wpdb']->log, function ($q) use ($tbl) { return strpos($q, "FROM $tbl") !== false; })); }
+function bounded(string $tbl): bool {
+    foreach (table_queries($tbl) as $q) {
+        if (preg_match('/ LIMIT (\d+)$/', $q, $m)) { if ((int) $m[1] > 500) { return false; } continue; }
+        if (preg_match('/ IN \((.*)\)$/', $q, $m)) { if (substr_count($m[1], "'") / 2 > 200) { return false; } continue; }
+        return false;
+    }
+    return true;
+}
+// Legacy records: one walk over the table, 500 rows per run, past unpaid rows too.
+reset_state();
+for ($i = 1; $i <= 1200; $i++) { $id = "L$i"; old_record($A, $id, 0, true); old_row($tbl, $id, 0 === $i % 10 ? 'unpaid' : 'paid', 100); }
+foreach (['L1', 'L500', 'L501'] as $id) { old_record($B, $id, 0, true); old_row($tblB, $id, 'paid', 100); }
+$GLOBALS['opts'][ckey($B)] = 7;
+$before_B = array_filter($GLOBALS['opts'], function ($k) use ($B) { return in_array($k, [rkey($B, 'L1'), rkey($B, 'L500'), rkey($B, 'L501'), ckey($B)], true); }, ARRAY_FILTER_USE_KEY);
+$runs = [];
+for ($r = 1; $r <= 3; $r++) { $GLOBALS['wpdb']->log = []; $runs[] = [InvoiceCheck::purge($A, 90), get_option(ckey($A)), bounded($tbl)]; if (1 === $r) { $after1 = [get_option(rkey($A, 'L499')), get_option(rkey($A, 'L500')), get_option(rkey($A, 'L501'))]; } }
+t('cu legacy: 1200 rows take three runs (500, 500, 200 rows; unpaid every 10th kept)', [450, 450, 180] === array_column($runs, 0));
+t('cu legacy: cursor 500, 1000, then done', [500, 1000, 'done'] === array_column($runs, 1));
+t('cu legacy: first run stops at row 500, past the unpaid row 500', false === $after1[0] && is_array($after1[1]) && is_array($after1[2]));
+t('cu legacy: table queries bounded', [true, true, true] === array_column($runs, 2));
+$GLOBALS['wpdb']->log = [];
+t('cu legacy: fourth run deletes nothing', 0 === InvoiceCheck::purge($A, 90));
+t('cu legacy: fourth run issues no table scan', [] === array_filter($GLOBALS['wpdb']->log, function ($q) { return strpos($q, 'WHERE id >') !== false; }));
+$kept = 0; for ($i = 10; $i <= 1200; $i += 10) { $kept += is_array(get_option(rkey($A, "L$i"))) ? 1 : 0; }
+t('cu legacy: all 120 unpaid rows kept their record', 120 === $kept);
+t('cu legacy: plugin B records and cursor untouched', $before_B === array_intersect_key($GLOBALS['opts'], $before_B) && 4 === count($before_B));
+// A legacy record whose row is unpaid and 100 days old survives; the cursor moves past it.
+reset_state();
+old_row($tbl, 'x1', 'paid', 100); old_record($A, 'x1', 0, true);
+old_row($tbl, 'x2', 'unpaid', 100); old_record($A, 'x2', 0, true);
+old_row($tbl, 'x3', 'paid', 100); old_record($A, 'x3', 0, true);
+t('cu legacy unpaid row: only the paid ones deleted', 2 === InvoiceCheck::purge($A, 90));
+t('cu legacy unpaid row: record survives, cursor advanced', is_array(get_option(rkey($A, 'x2'))) && 'done' === get_option(ckey($A)));
+reset_state();
+old_row($tbl, 'x4', 'paid', 100); old_record($A, 'x4', 100); $GLOBALS['opts'][ikey($A)]['x4'] = time();
+t('cu legacy: a record in the index is left to the index path', 0 === InvoiceCheck::purge($A, 90) && is_array(get_option(rkey($A, 'x4'))) && 'done' === get_option(ckey($A)));
+// No payment table: done at once, no scan.
+reset_state();
+$GLOBALS['wpdb']->log = [];
+InvoiceCheck::purge($N, 90);
+t('cu legacy: plugin without a table is done at once', 'done' === get_option(ckey($N)) && [] === array_filter($GLOBALS['wpdb']->log, function ($q) { return strpos($q, 'SELECT ') === 0; }));
+// A table read that fails is tried again, never marked done.
+reset_state();
+old_row($tbl, 'y1', 'paid', 100); old_record($A, 'y1', 0, true);
+$GLOBALS['wpdb']->throw_on = 'WHERE id >';
+try { InvoiceCheck::purge($A, 90); } catch (RuntimeException $e) {}
+$GLOBALS['wpdb']->throw_on = '';
+t('cu legacy: failed scan leaves the cursor', false === get_option(ckey($A)) && is_array(get_option(rkey($A, 'y1'))));
+
+// Unpaid invoices: kept 365 days, then purged.
+reset_state();
+old_record($A, 'u100', 100); old_row($tbl, 'u100', 'unpaid', 100);
+old_record($A, 'u400', 400); old_row($tbl, 'u400', 'unpaid', 400);
+old_record($A, 'u364', 364); old_row($tbl, 'u364', 'unpaid', 364);
+t('cu unpaid: purge(90) deletes the 400-day one only', 1 === InvoiceCheck::purge($A, 90));
+t('cu unpaid: 100 days old survives purge(90)', is_array(get_option(rkey($A, 'u100'))) && isset(get_option(ikey($A))['u100']));
+t('cu unpaid: 364 days old survives', is_array(get_option(rkey($A, 'u364'))));
+t('cu unpaid: 400 days old purged, out of the index', false === get_option(rkey($A, 'u400')) && !isset(get_option(ikey($A))['u400']));
+t('cu unpaid: 100 days old survives purge(1)', 0 === InvoiceCheck::purge($A, 1) && is_array(get_option(rkey($A, 'u100'))));
+t('cu unpaid: survives purge(90) again', 0 === InvoiceCheck::purge($A, 90) && is_array(get_option(rkey($A, 'u100'))) && is_array(get_option(rkey($A, 'u364'))));
+t('cu unpaid: open invoice still paid', InvoiceCheck::is_paid($A, 'u100', $inv, false));
+t('cu unpaid: 365+ days without a table row status: age alone', 1 === (function () use ($N) { old_record($N, 'n400', 400); return InvoiceCheck::purge($N, 90); })());
+
+// Index path: 1000 entries per run, oldest first; the status lookup is per chunk of ids.
+reset_state();
+$GLOBALS['opts'][ckey($A)] = 'done';
+$GLOBALS['opts'][ckey($B)] = 'done';
+$ix = [];
+for ($i = 1; $i <= 2500; $i++) { $id = "P$i"; $t = time() - (100 * DAY_IN_SECONDS) - $i * 60; $GLOBALS['opts'][rkey($A, $id)] = ['amount' => '1', 'currency' => 'EUR', 't' => $t]; $ix[$id] = $t; $GLOBALS['wpdb']->tables[$tbl][$id] = 'paid'; }
+$GLOBALS['opts'][ikey($A)] = $ix;
+old_record($B, 'P1', 100); $GLOBALS['wpdb']->tables[$tblB]['P1'] = 'paid';
+$before_B = array_filter($GLOBALS['opts'], function ($k) use ($B) { return in_array($k, [rkey($B, 'P1'), ikey($B), ckey($B)], true); }, ARRAY_FILTER_USE_KEY);
+$counts = []; $sizes = []; $ok = true; $ins = [];
+for ($r = 1; $r <= 3; $r++) {
+    $GLOBALS['wpdb']->log = [];
+    $counts[] = InvoiceCheck::purge($A, 90);
+    $sizes[] = count(get_option(ikey($A)));
+    $ok = $ok && bounded($tbl);
+    $ins[] = count(array_filter(table_queries($tbl), function ($q) { return strpos($q, ' IN (') !== false; }));
+    if (1 === $r) { $oldest_gone = false === get_option(rkey($A, 'P2500')) && false === get_option(rkey($A, 'P1501')) && is_array(get_option(rkey($A, 'P1500'))); }
+}
+t('cu index: 2500 old paid entries, exactly 1000 per run', [1000, 1000, 500] === $counts);
+t('cu index: purged entries leave the index in the same run', [1500, 500, 0] === $sizes);
+t('cu index: oldest first', $oldest_gone);
+t('cu index: status lookup bounded (LIMIT or IN of at most 200)', $ok);
+t('cu index: status lookup one IN query per 200 ids', [5, 5, 3] === $ins);
+t('cu index: plugin B untouched', $before_B === array_intersect_key($GLOBALS['opts'], $before_B) && 3 === count($before_B));
+// Open invoices never crowd out the batch: 1000 old unpaid entries older than one old paid one.
+reset_state();
+$GLOBALS['opts'][ckey($A)] = 'done';
+$ix = [];
+for ($i = 1; $i <= 1000; $i++) { $id = "O$i"; $t = time() - 200 * DAY_IN_SECONDS - $i; $GLOBALS['opts'][rkey($A, $id)] = ['amount' => '1', 'currency' => 'EUR', 't' => $t]; $ix[$id] = $t; $GLOBALS['wpdb']->tables[$tbl][$id] = 'unpaid'; }
+$GLOBALS['opts'][ikey($A)] = $ix;
+old_record($A, 'Q', 100); $GLOBALS['wpdb']->tables[$tbl]['Q'] = 'paid';
+t('cu index: first run looks at the 1000 open ones, keeps them', 0 === InvoiceCheck::purge($A, 90) && is_array(get_option(rkey($A, 'O1'))));
+t('cu index: next run reaches the paid one', 1 === InvoiceCheck::purge($A, 90) && false === get_option(rkey($A, 'Q')));
+t('cu index: open ones all still there', 1000 === count(get_option(ikey($A))) && is_array(get_option(rkey($A, 'O1000'))));
 
 // ---------- BTCPay key acceptance ----------
 $S = 'Store1';
@@ -1010,6 +1114,7 @@ reg_setup('coinsnap', $empty_list['coinsnap']);
 $GLOBALS['wpdb']->throw_on = 'SHOW TABLES';
 $got = Registrar::ensure($R);
 t('reg purge: an exception in purge() does not change the result', true === $expect['ok'] && $expect === $got && is_secret(rec('coinsnap')['secret'] ?? null));
+t('reg purge: transient stays set after purge() threw', isset($GLOBALS['trans']['plugR_inv_purged']));
 reset_state();
 $expect = Registrar::ensure($R);
 reset_state();

@@ -18,6 +18,13 @@ if ( ! defined( 'ABSPATH' ) ) {
 
 class InvoiceCheck {
 
+    /** An unpaid invoice's amount record is kept this long, whatever purge()'s $days. */
+    public const UNPAID_KEEP_DAYS = 365;
+
+    private const INDEX_BATCH  = 1000;
+    private const LEGACY_BATCH = 500;
+    private const STATUS_CHUNK = 200;
+
     /**
      * Settled, not marked paid by hand in BTCPay, and created through this plugin (it has a payment row).
      *
@@ -63,14 +70,19 @@ class InvoiceCheck {
     }
 
     /**
-     * Delete this plugin's amount records older than $days, except where the invoice's row in the
-     * plugin's payment table is 'unpaid' (an open invoice keeps its record, whatever its age).
+     * Delete this plugin's old amount records. Small enough to run inside an admin request: at most
+     * 1000 index entries and 500 payment-table rows per run.
      *
-     * A record's age is its 't'; a record without 't' (written by core 1.1.x/1.2.0) counts as created at
-     * coinsnap_core_records_since. Records are found through the index and, when the plugin has a
-     * payment table, through the table's rows that are not 'unpaid' and were created more than $days
-     * ago (this finds the records written before the index existed). A plugin without a payment table
-     * decides by age alone, and its records written before the index existed stay: their ids are unknown.
+     * Indexed records (written since core 1.3.0), oldest first: a record older than $days is deleted,
+     * unless the invoice's row in the payment table is 'unpaid': then it is kept until it is
+     * UNPAID_KEEP_DAYS old, whatever $days is. The record's own 't' decides; the time in the index only
+     * chooses what to look at, so a lost or wrong index entry never deletes a record that should stay.
+     *
+     * Records written before the index existed (core 1.1.x/1.2.0, no 't') are found once, by walking the
+     * plugin's payment table 500 rows per run (cursor option coinsnap_core_inv_legacy_<md5(option_key)>);
+     * a record is deleted when its row is not 'unpaid' and was created more than $days ago. Rows still
+     * unpaid or younger at that time keep their record until delete_all(). A plugin without a payment
+     * table keeps its records from before the index: their ids are unknown.
      * Another plugin's records are never touched: the key includes the option_key.
      *
      * @param PluginInstance $instance Plugin config.
@@ -80,26 +92,9 @@ class InvoiceCheck {
     public static function purge( PluginInstance $instance, int $days = 90 ): int {
         $cutoff  = time() - max( 1, $days ) * DAY_IN_SECONDS;
         $table   = self::table( $instance );
-        $open    = null === $table ? array() : array_flip( self::invoice_ids( $table, 'WHERE payment_status = %s', 'unpaid' ) );
         $index   = self::index( $instance );
-        $ids     = array_keys( $index );
-        $deleted = 0;
-        if ( null !== $table ) {
-            $ids = array_merge( $ids, self::invoice_ids( $table, 'WHERE payment_status <> %s AND created_at < %s', 'unpaid', gmdate( 'Y-m-d H:i:s', $cutoff ) ) );
-        }
-        foreach ( array_unique( array_map( 'strval', $ids ) ) as $invoice_id ) {
-            $record = get_option( self::record_key( $instance, $invoice_id ) );
-            if ( ! is_array( $record ) ) {
-                unset( $index[ $invoice_id ] );
-                continue;
-            }
-            if ( isset( $open[ $invoice_id ] ) || self::created_at( $record ) >= $cutoff ) {
-                continue;
-            }
-            delete_option( self::record_key( $instance, $invoice_id ) );
-            unset( $index[ $invoice_id ] );
-            ++$deleted;
-        }
+        $deleted = self::purge_indexed( $instance, $table, $index, $cutoff );
+        $deleted += self::purge_legacy( $instance, $table, $index, $cutoff );
         if ( self::index( $instance ) !== $index ) {
             update_option( self::index_key( $instance ), $index, false );
         }
@@ -107,8 +102,9 @@ class InvoiceCheck {
     }
 
     /**
-     * Delete every amount record of this plugin and its index, for uninstall.php. Records written before
-     * the index existed are found through the payment table; a plugin without one keeps those.
+     * Delete every amount record of this plugin, its index and its scan cursor, for uninstall.php.
+     * Records written before the index existed are found through every row of the payment table; a
+     * plugin without one keeps those.
      *
      * @param PluginInstance $instance Plugin config.
      * @return int How many records were deleted.
@@ -128,7 +124,89 @@ class InvoiceCheck {
             }
         }
         delete_option( self::index_key( $instance ) );
+        delete_option( self::cursor_key( $instance ) );
         return $deleted;
+    }
+
+    /** The oldest INDEX_BATCH index entries older than $cutoff; $index loses the entries deleted. */
+    private static function purge_indexed( PluginInstance $instance, ?string $table, array &$index, int $cutoff ): int {
+        $old = array_filter(
+            $index,
+            function ( $t ) use ( $cutoff ) {
+                return (int) $t < $cutoff;
+            }
+        );
+        asort( $old );
+        $ids       = array_map( 'strval', array_keys( array_slice( $old, 0, self::INDEX_BATCH, true ) ) );
+        $open      = null === $table ? array() : self::unpaid_among( $table, $ids );
+        $keep_open = time() - self::UNPAID_KEEP_DAYS * DAY_IN_SECONDS;
+        $deleted   = 0;
+        foreach ( $ids as $invoice_id ) {
+            $record = get_option( self::record_key( $instance, $invoice_id ) );
+            if ( ! is_array( $record ) ) {
+                unset( $index[ $invoice_id ] );
+                continue;
+            }
+            $t = self::created_at( $record );
+            if ( $t >= $cutoff ) {
+                $index[ $invoice_id ] = $t;
+                continue;
+            }
+            if ( isset( $open[ $invoice_id ] ) && $t >= $keep_open ) {
+                // Look again when it is UNPAID_KEEP_DAYS old, so open invoices never crowd out the batch.
+                $index[ $invoice_id ] = $t + ( $cutoff - $keep_open );
+                continue;
+            }
+            delete_option( self::record_key( $instance, $invoice_id ) );
+            unset( $index[ $invoice_id ] );
+            ++$deleted;
+        }
+        return $deleted;
+    }
+
+    /** One batch of the one-time walk over the payment table for records written before the index. */
+    private static function purge_legacy( PluginInstance $instance, ?string $table, array $index, int $cutoff ): int {
+        global $wpdb;
+        $cursor = get_option( self::cursor_key( $instance ), 0 );
+        if ( 'done' === $cursor ) {
+            return 0;
+        }
+        if ( null === $table ) {
+            update_option( self::cursor_key( $instance ), 'done', false );
+            return 0;
+        }
+        // phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared,WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching -- table name comes from the plugin config.
+        $rows = $wpdb->get_results( $wpdb->prepare( "SELECT id, payment_invoice_id, payment_status, created_at FROM {$table} WHERE id > %d ORDER BY id ASC LIMIT %d", (int) $cursor, self::LEGACY_BATCH ), ARRAY_A );
+        if ( ! is_array( $rows ) ) {
+            return 0; // Not read: try again next time, never mark it done.
+        }
+        $old     = gmdate( 'Y-m-d H:i:s', $cutoff );
+        $deleted = 0;
+        foreach ( $rows as $row ) {
+            $cursor     = max( (int) $cursor, (int) $row['id'] );
+            $invoice_id = (string) $row['payment_invoice_id'];
+            if ( 'unpaid' === $row['payment_status'] || (string) $row['created_at'] >= $old || isset( $index[ $invoice_id ] ) ) {
+                continue;
+            }
+            $record = get_option( self::record_key( $instance, $invoice_id ) );
+            if ( ! is_array( $record ) || ( isset( $record['t'] ) && (int) $record['t'] >= $cutoff ) ) {
+                continue;
+            }
+            delete_option( self::record_key( $instance, $invoice_id ) );
+            ++$deleted;
+        }
+        update_option( self::cursor_key( $instance ), count( $rows ) < self::LEGACY_BATCH ? 'done' : $cursor, false );
+        return $deleted;
+    }
+
+    /** @return array<string, int> the ids among $ids whose row is 'unpaid' (as keys), STATUS_CHUNK ids per query. */
+    private static function unpaid_among( string $table, array $ids ): array {
+        $open = array();
+        foreach ( array_chunk( $ids, self::STATUS_CHUNK ) as $chunk ) {
+            $in   = implode( ', ', array_fill( 0, count( $chunk ), '%s' ) );
+            $open = array_merge( $open, self::invoice_ids( $table, "WHERE payment_status = %s AND payment_invoice_id IN ({$in})", 'unpaid', ...$chunk ) );
+        }
+        return array_flip( $open );
     }
 
     // Keyed by plugin as well, so another Coinsnap plugin on the same site and store never counts this plugin's invoices as its own (6.4).
@@ -140,7 +218,11 @@ class InvoiceCheck {
         return 'coinsnap_core_inv_index_' . md5( $instance->option_key() );
     }
 
-    /** @return array<string, int> invoice id => time recorded. */
+    private static function cursor_key( PluginInstance $instance ): string {
+        return 'coinsnap_core_inv_legacy_' . md5( $instance->option_key() );
+    }
+
+    /** @return array<string, int> invoice id => time recorded (later for an open invoice already looked at). */
     private static function index( PluginInstance $instance ): array {
         $index = get_option( self::index_key( $instance ), array() );
         return is_array( $index ) ? $index : array();
