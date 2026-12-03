@@ -219,7 +219,7 @@ function cw615(string $prov, $answer) {
     $p   = $prov === 'btcpay' ? new BTCPayProvider($A) : new CoinsnapProvider($A);
     $res = $p->check_webhook();
     $bad = 0;
-    foreach ($GLOBALS['http_log'] as $e) { if (strpos(json_encode($e), '"DELETE"') !== false || strpos(json_encode($e), '"POST"') !== false) { $bad++; } }
+    foreach ($GLOBALS['http_log'] as $e) { if (strpos($e, 'DELETE ') === 0 || strpos($e, 'POST ') === 0) { $bad++; } }
     return [$res, 0 === $bad];
 }
 $hook615 = 'https://shop.example.test/wp-json/plugA/v1/webhook/';
@@ -249,6 +249,13 @@ foreach ($cases615 as [$prov, $label, $answer, $expect]) {
     [$res, $clean] = cw615($prov, $answer);
     t("6.15 $prov $label = " . ($expect ? 'true' : 'false'), $expect === $res);
     if ($expect) { t("6.15 $prov $label: no DELETE or POST", $clean); }
+}
+// The matcher above is live: a readable list holding our URL under another id makes check_webhook() delete that webhook.
+foreach (['coinsnap', 'btcpay'] as $prov) {
+    [$res, $clean] = cw615($prov, resp(200, [['id' => 'other', 'url' => $hook615 . $prov]]));
+    t("6.15 $prov 200 list with our URL under another id = false", false === $res);
+    t("6.15 $prov 200 list with our URL under another id: the DELETE is seen", false === $clean);
+    t("6.15 $prov 200 list with our URL under another id: logged as DELETE", 1 === count(array_filter($GLOBALS['http_log'], function ($e) { return strpos($e, 'DELETE ') === 0 && substr($e, -strlen('/other')) === '/other'; })));
 }
 
 // ---------- exchange rates: not needed for Coinsnap ----------
