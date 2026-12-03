@@ -25,7 +25,7 @@ function __($s, $d = null) { return $s; }
 function esc_html__($s, $d = null) { return $s; }
 function get_home_url() { return 'https://shop.example.test'; }
 function wp_parse_url($u) { return parse_url($u); }
-function home_url($p = '') { return 'https://shop.example.test/' . ltrim($p, '/'); }
+function home_url($p = '') { return ($GLOBALS['home_scheme'] ?? 'https') . '://shop.example.test/' . ltrim($p, '/'); }
 function rest_url($p = '') { return home_url('wp-json/' . ltrim($p, '/')); }
 function wp_json_encode($v) { return json_encode($v); }
 function sanitize_text_field($s) { return trim(strip_tags((string) $s)); }

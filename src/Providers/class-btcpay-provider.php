@@ -246,8 +246,10 @@ class BTCPayProvider implements PaymentProviderInterface {
 	 * @param int    $form_id      Form ID.
 	 * @param int    $amount       Amount.
 	 * @param string $currency     Currency code.
-	 * @param array  $invoice_data Invoice data.
-	 * @return array { invoice_id: string, payment_url: string, details: array, expires_at?: int }
+	 * @param array  $invoice_data Invoice data. 'with_details' => true also asks BTCPay for the payment
+	 *                             methods (one more GET) to fill details with the Lightning invoice and BIP21.
+	 * @return array { invoice_id: string, payment_url: string, details: array, expires_at?: int }; details are
+	 *               validated, not sanitized (see InvoiceMetadata::details()): a value that does not match is left out.
 	 */
 	public function create_invoice( int $form_id, int $amount, string $currency, array $invoice_data ): array {
 		$s       = $this->get_settings();
@@ -314,10 +316,29 @@ class BTCPayProvider implements PaymentProviderInterface {
 				return array();
 			}
 			\CoinsnapCore\Webhook\InvoiceCheck::record( $this->instance, $invoice_id, (string) $api_amount, $currency );
+			$details = \CoinsnapCore\Util\InvoiceMetadata::details( $body, $payment_url );
+			// BTCPay's create reply has no Lightning invoice or BIP21: they come from the payment methods,
+			// fetched only when the caller asks. A failure here never fails the created invoice.
+			if ( ! empty( $invoice_data['with_details'] ) ) {
+				$pm_res = wp_remote_request(
+					$url . '/' . rawurlencode( $invoice_id ) . '/payment-methods',
+					array(
+						'method'  => 'GET',
+						'headers' => $args['headers'],
+						'timeout' => 20,
+					)
+				);
+				if ( ! is_wp_error( $pm_res ) && 200 === wp_remote_retrieve_response_code( $pm_res ) ) {
+					$methods = json_decode( wp_remote_retrieve_body( $pm_res ), true );
+					if ( is_array( $methods ) ) {
+						$details = \CoinsnapCore\Util\InvoiceMetadata::details_from_methods( $details, $methods );
+					}
+				}
+			}
 			return array(
 				'invoice_id'  => $invoice_id,
 				'payment_url' => $payment_url,
-				'details'     => \CoinsnapCore\Util\InvoiceMetadata::details( $body ),
+				'details'     => $details,
 			);
 		}
 		return array();

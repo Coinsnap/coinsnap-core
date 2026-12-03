@@ -75,7 +75,7 @@ final class InvoiceMetadata {
 	/**
 	 * The return URL and redirect flag from $invoice_data (keys redirect_url, redirect_automatically).
 	 *
-	 * The URL is used only when it is an http/https URL whose host equals the host of home_url():
+	 * The URL is used only when its scheme is https or the scheme of home_url() and its host equals the host of home_url():
 	 * a payment page must not send the buyer to another site. Anything else gives ''.
 	 * 'automatic' is the caller's flag as a bool; true when a URL is used and no flag was given;
 	 * null (send nothing) when there is neither a URL nor a flag.
@@ -93,6 +93,7 @@ final class InvoiceMetadata {
 				$parts = wp_parse_url( $cand );
 				$home  = wp_parse_url( home_url() );
 				if ( is_array( $parts ) && is_array( $home ) && isset( $parts['scheme'], $parts['host'], $home['host'] )
+					&& in_array( strtolower( $parts['scheme'] ), array( 'https', strtolower( (string) ( $home['scheme'] ?? 'https' ) ) ), true )
 					&& in_array( strtolower( $parts['scheme'] ), array( 'http', 'https' ), true )
 					&& strtolower( $parts['host'] ) === strtolower( $home['host'] ) ) {
 					$url = $cand;
@@ -118,35 +119,117 @@ final class InvoiceMetadata {
 	 * The payment details of a create-invoice reply that the plugin may show to the buyer.
 	 *
 	 * Only lightningInvoice, onchainAddress, bip21, qrCodes, paymentLink, checkoutLink and expiresAt
-	 * are taken, and only when present and not empty. Strings go through sanitize_text_field;
-	 * qrCodes stays an array of its string entries (they may be data URIs or markup, the plugin escapes them).
+	 * are taken, and each is validated, not sanitized (sanitize_text_field would strip %XX octets from
+	 * a BIP21 label or link); a value that does not match is dropped:
+	 * - every string: no whitespace, control character, backslash, quote or angle bracket;
+	 * - checkoutLink: http(s) URL, equal to $payment_url when that is given; paymentLink: http(s), lightning: or bitcoin:;
+	 *   bip21: bitcoin:; lightningInvoice: ln + letters/digits; onchainAddress: 14-100 letters/digits;
+	 * - expiresAt: int or digits, returned as int;
+	 * - qrCodes: only lightningQR, bip21QR, bitcoinQR, each a data:image/ or https:// string.
 	 *
-	 * @param array $reply Decoded reply of the provider.
+	 * @param array  $reply       Decoded reply of the provider.
+	 * @param string $payment_url The payment_url returned to the caller (checkoutLink of the same reply).
 	 * @return array
 	 */
-	public static function details( array $reply ): array {
+	public static function details( array $reply, string $payment_url = '' ): array {
 		$out = array();
 		foreach ( array( 'lightningInvoice', 'onchainAddress', 'bip21', 'paymentLink', 'checkoutLink', 'expiresAt' ) as $key ) {
-			if ( ! isset( $reply[ $key ] ) ) {
+			$value = self::detail( $key, $reply[ $key ] ?? null );
+			if ( null === $value || ( 'checkoutLink' === $key && '' !== $payment_url && $value !== $payment_url ) ) {
 				continue;
 			}
-			$value = $reply[ $key ];
-			if ( is_string( $value ) ) {
-				$value = sanitize_text_field( $value );
-			} elseif ( ! is_int( $value ) && ! is_float( $value ) ) {
-				continue;
-			}
-			if ( '' !== $value ) {
-				$out[ $key ] = $value;
-			}
+			$out[ $key ] = $value;
 		}
 		if ( isset( $reply['qrCodes'] ) && is_array( $reply['qrCodes'] ) ) {
-			$codes = array_filter( $reply['qrCodes'], 'is_string' );
+			$codes = array();
+			foreach ( array( 'lightningQR', 'bip21QR', 'bitcoinQR' ) as $key ) {
+				$value = $reply['qrCodes'][ $key ] ?? null;
+				if ( self::safe( $value ) && preg_match( '#^(data:image/|https://)#i', $value ) ) {
+					$codes[ $key ] = $value;
+				}
+			}
 			if ( array() !== $codes ) {
 				$out['qrCodes'] = $codes;
 			}
 		}
 		return $out;
+	}
+
+	/**
+	 * Add what BTCPay's payment-methods list tells: a lightning: link gives paymentLink and lightningInvoice;
+	 * a bitcoin: link gives bip21 (when none yet) and onchainAddress from its destination (when none yet);
+	 * otherwise the first link gives paymentLink. Every value is validated like in details().
+	 *
+	 * @param array $details Details so far.
+	 * @param array $methods Decoded payment-methods list.
+	 * @return array
+	 */
+	public static function details_from_methods( array $details, array $methods ): array {
+		foreach ( $methods as $method ) {
+			if ( ! is_array( $method ) ) {
+				continue;
+			}
+			$link = self::detail( 'paymentLink', $method['paymentLink'] ?? null );
+			if ( null === $link ) {
+				continue;
+			}
+			if ( 0 === stripos( $link, 'lightning:' ) ) {
+				$details['paymentLink'] = $link;
+				$invoice                = self::detail( 'lightningInvoice', substr( $link, strlen( 'lightning:' ) ) );
+				if ( null !== $invoice ) {
+					$details['lightningInvoice'] = $invoice;
+				}
+				break;
+			}
+			if ( ! isset( $details['bip21'] ) && 0 === stripos( $link, 'bitcoin:' ) ) {
+				$details['bip21'] = $link;
+				$address          = self::detail( 'onchainAddress', $method['destination'] ?? null );
+				if ( ! isset( $details['onchainAddress'] ) && null !== $address ) {
+					$details['onchainAddress'] = $address;
+				}
+			}
+			if ( ! isset( $details['paymentLink'] ) ) {
+				$details['paymentLink'] = $link;
+			}
+		}
+		return $details;
+	}
+
+	/**
+	 * One validated detail, or null.
+	 *
+	 * @param string $key   Detail name.
+	 * @param mixed  $value Value from the provider.
+	 * @return string|int|null
+	 */
+	private static function detail( string $key, $value ) {
+		if ( 'expiresAt' === $key ) {
+			if ( is_int( $value ) ) {
+				return $value;
+			}
+			return ( is_string( $value ) && preg_match( '/^[0-9]{1,15}$/', $value ) ) ? (int) $value : null;
+		}
+		if ( ! self::safe( $value ) ) {
+			return null;
+		}
+		$patterns = array(
+			'checkoutLink'     => '#^https?://#i',
+			'paymentLink'      => '#^(https?://|lightning:|bitcoin:)#i',
+			'bip21'            => '#^bitcoin:#i',
+			'lightningInvoice' => '/^ln[a-z0-9]+$/i',
+			'onchainAddress'   => '/^[A-Za-z0-9]{14,100}$/',
+		);
+		return ( isset( $patterns[ $key ] ) && preg_match( $patterns[ $key ], $value ) ) ? $value : null;
+	}
+
+	/**
+	 * A non-empty string without whitespace, control characters, backslash, quotes or angle brackets.
+	 *
+	 * @param mixed $value Value.
+	 * @return bool
+	 */
+	private static function safe( $value ): bool {
+		return is_string( $value ) && 1 === preg_match( '/^[^\x00-\x20\x7f\\\\"\'<>]+$/', $value );
 	}
 
 	/**

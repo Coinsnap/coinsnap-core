@@ -23,11 +23,14 @@ interface PaymentProviderInterface {
 	 *                               description, and metadata (any further keys, nested arrays allowed;
 	 *                               they win over the built ones). See Util\InvoiceMetadata::build().
 	 *                               Also optional: redirect_url (sent only when http/https and on the
-	 *                               host of home_url()) and redirect_automatically (bool; true when a
-	 *                               URL is sent).
+	 *                               host of home_url(), https or the scheme of home_url()) and
+	 *                               redirect_automatically (bool; true when a URL is sent); with_details
+	 *                               (BTCPay only: one more request for the Lightning invoice and BIP21).
 	 * @return array { invoice_id: string, payment_url: string, details: array, expires_at?: int };
 	 *               details holds those of lightningInvoice, onchainAddress, bip21, qrCodes,
-	 *               paymentLink, checkoutLink, expiresAt that the reply contains; when Coinsnap
+	 *               paymentLink, checkoutLink, expiresAt that the reply contains and that pass validation (not
+	 *               sanitize_text_field: URI/invoice/address formats, no whitespace, quotes or brackets; qrCodes
+	 *               only lightningQR/bip21QR/bitcoinQR as data:image/ or https://; expiresAt as int); when Coinsnap
 	 *               refused the request (400/422), { error: 'invoice_refused', status: int,
 	 *               message: string } with the server's message as plain text ('' if none);
 	 *               an empty array on any other failure.

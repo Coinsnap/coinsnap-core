@@ -265,7 +265,8 @@ class CoinsnapProvider implements PaymentProviderInterface {
 	 * @param int    $amount       Amount.
 	 * @param string $currency     Currency code.
 	 * @param array  $invoice_data Invoice data.
-	 * @return array { invoice_id: string, payment_url: string, details: array, expires_at?: int }
+	 * @return array { invoice_id: string, payment_url: string, details: array, expires_at?: int }; details are
+	 *               validated, not sanitized (see InvoiceMetadata::details()): a value that does not match is left out.
 	 */
 	public function create_invoice( int $form_id, int $amount, string $currency, array $invoice_data ): array {
 		$settings = $this->get_settings();
@@ -363,7 +364,7 @@ class CoinsnapProvider implements PaymentProviderInterface {
 					return array(
 						'invoice_id'  => $invoice_id,
 						'payment_url' => $payment_url,
-						'details'     => \CoinsnapCore\Util\InvoiceMetadata::details( $body ),
+						'details'     => \CoinsnapCore\Util\InvoiceMetadata::details( $body, $payment_url ),
 					);
 				}
 			}

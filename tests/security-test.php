@@ -438,9 +438,9 @@ foreach (['coinsnap', 'btcpay'] as $prov) {
         $sent = $prov === 'btcpay' ? ($b['checkout'] ?? []) : $b;
         t("rd $prov bad url not sent: " . json_encode($bad), !isset($sent['redirectUrl']) && !isset($sent['redirectURL']) && !isset($sent['redirectAutomatically']));
     }
-    [, $b] = capture_create($prov, ['redirect_url' => 'HTTP://Shop.Example.Test/x']);
+    [, $b] = capture_create($prov, ['redirect_url' => 'HTTPS://Shop.Example.Test/x']);
     $sent = $prov === 'btcpay' ? $b['checkout'] : $b;
-    t("rd $prov host and scheme compared case-insensitively", ($sent['redirectUrl'] ?? $sent['redirectURL'] ?? '') === 'HTTP://Shop.Example.Test/x');
+    t("rd $prov host and scheme compared case-insensitively", ($sent['redirectUrl'] ?? $sent['redirectURL'] ?? '') === 'HTTPS://Shop.Example.Test/x');
 }
 [, $b] = capture_create('coinsnap', ['redirect_url' => $ret, 'redirect_automatically' => false]);
 t('rd coinsnap automatic false sent', ($b['redirectUrl'] ?? null) === $ret && array_key_exists('redirectAutomatically', $b) && $b['redirectAutomatically'] === false);
@@ -464,13 +464,13 @@ function capture_reply(string $prov, array $reply): array {
     $p = $prov === 'btcpay' ? new BTCPayProvider($GLOBALS['A']) : new CoinsnapProvider($GLOBALS['A']);
     return $p->create_invoice(42, 1500, 'EUR', []);
 }
-$reply = ['id' => 'invD', 'checkoutLink' => 'https://pay.test/i/invD', 'lightningInvoice' => 'lnbc1<b>x</b>', 'bip21' => 'bitcoin:bc1qabc?amount=0.001',
-    'qrCodes' => ['lightningQR' => 'data:image/png;base64,AAA', 'bip21QR' => 'data:image/png;base64,BBB', 'junk' => ['x']], 'apiKey' => 'SECRET', 'storeId' => 'S', 'expiresAt' => 1900000000];
+$reply = ['id' => 'invD', 'checkoutLink' => 'https://pay.test/i/invD', 'lightningInvoice' => 'lnbc1x', 'bip21' => 'bitcoin:bc1qabc?amount=0.001',
+    'qrCodes' => ['lightningQR' => 'data:image/png;base64,AAA', 'bip21QR' => 'data:image/png;base64,BBB', 'junk' => 'https://x.test/q.png'], 'apiKey' => 'SECRET', 'storeId' => 'S', 'expiresAt' => 1900000000];
 foreach (['coinsnap', 'btcpay'] as $prov) {
     $r = capture_reply($prov, $reply);
     $d = $r['details'] ?? [];
     t("rd $prov invoice_id and payment_url unchanged", ($r['invoice_id'] ?? '') === 'invD' && ($r['payment_url'] ?? '') === 'https://pay.test/i/invD');
-    t("rd $prov details lightningInvoice sanitized, bip21, qrCodes", ($d['lightningInvoice'] ?? '') === 'lnbc1x' && ($d['bip21'] ?? '') === 'bitcoin:bc1qabc?amount=0.001' && ($d['qrCodes'] ?? null) === ['lightningQR' => 'data:image/png;base64,AAA', 'bip21QR' => 'data:image/png;base64,BBB']);
+    t("rd $prov details lightningInvoice, bip21, qrCodes", ($d['lightningInvoice'] ?? '') === 'lnbc1x' && ($d['bip21'] ?? '') === 'bitcoin:bc1qabc?amount=0.001' && ($d['qrCodes'] ?? null) === ['lightningQR' => 'data:image/png;base64,AAA', 'bip21QR' => 'data:image/png;base64,BBB']);
     t("rd $prov details no apiKey or other fields", !array_key_exists('apiKey', $d) && !array_key_exists('storeId', $d) && !array_key_exists('id', $d));
     t("rd $prov details checkoutLink and expiresAt", ($d['checkoutLink'] ?? '') === 'https://pay.test/i/invD' && ($d['expiresAt'] ?? null) === 1900000000);
     $r = capture_reply($prov, ['id' => 'invE', 'checkoutLink' => 'https://pay.test/i/invE']);
@@ -481,6 +481,93 @@ foreach (['coinsnap', 'btcpay'] as $prov) {
 [$r] = capture_create('coinsnap', ['order_id' => 'R1']);
 $rec = get_option('coinsnap_core_inv_' . md5('plugA_settings|invNew'));
 t('rd amount record still written', is_array($rec) && $rec['amount'] === '15.00000000');
+
+// ---------- create_invoice: validated details, scheme, with_details ----------
+// Redirect scheme: https, or the scheme of home_url().
+foreach (['coinsnap', 'btcpay'] as $prov) {
+    $sentf = function (array $b) use ($prov) { $x = $prov === 'btcpay' ? ($b['checkout'] ?? []) : $b; return $x['redirectUrl'] ?? $x['redirectURL'] ?? null; };
+    [, $b] = capture_create($prov, ['redirect_url' => 'http://shop.example.test/x']);
+    t("rv $prov http URL on https site not sent", null === $sentf($b));
+    [, $b] = capture_create($prov, ['redirect_url' => 'https://shop.example.test/x']);
+    t("rv $prov https URL on https site sent", 'https://shop.example.test/x' === $sentf($b));
+    $GLOBALS['home_scheme'] = 'http';
+    [, $b] = capture_create($prov, ['redirect_url' => 'http://shop.example.test/x']);
+    t("rv $prov http URL on http site sent", 'http://shop.example.test/x' === $sentf($b));
+    [, $b] = capture_create($prov, ['redirect_url' => 'https://shop.example.test/x']);
+    t("rv $prov https URL on http site sent", 'https://shop.example.test/x' === $sentf($b));
+    unset($GLOBALS['home_scheme']);
+    foreach (["https://shop.example.test/a\tb", "https://shop.example.test/a\nb", "https://shop.example.test/a\0b", "https://shop.example.test/x\r\nSet-Cookie: a=b"] as $bad) {
+        [, $b] = capture_create($prov, ['redirect_url' => $bad]);
+        t("rv $prov control char URL not sent: " . json_encode($bad), null === $sentf($b));
+    }
+}
+
+// qrCodes: allowed keys, data:image/ or https:// only, no markup.
+$qr = fn(array $codes) => capture_reply('coinsnap', ['id' => 'q', 'checkoutLink' => 'https://pay.test/i/q', 'qrCodes' => $codes])['details']['qrCodes'] ?? null;
+t('rq data URI kept', ['lightningQR' => 'data:image/png;base64,AAA='] === $qr(['lightningQR' => 'data:image/png;base64,AAA=']));
+t('rq https URL kept', ['bip21QR' => 'https://pay.test/qr/1.png'] === $qr(['bip21QR' => 'https://pay.test/qr/1.png']));
+t('rq bitcoinQR kept', ['bitcoinQR' => 'https://pay.test/qr/2.png'] === $qr(['bitcoinQR' => 'https://pay.test/qr/2.png']));
+t('rq svg markup dropped', null === $qr(['lightningQR' => '<svg onload=alert(1)>']));
+t('rq javascript: dropped', null === $qr(['lightningQR' => 'javascript:alert(1)']));
+t('rq data:text/html dropped', null === $qr(['lightningQR' => 'data:text/html;base64,PHNjcmlwdD4=']));
+t('rq http (not https) dropped', null === $qr(['lightningQR' => 'http://pay.test/q.png']));
+t('rq quote dropped', null === $qr(['lightningQR' => 'https://pay.test/q.png" onerror="x']));
+t('rq apostrophe, space, backslash, bracket dropped', null === $qr(['a' => 1, 'lightningQR' => "https://p.test/'x", 'bip21QR' => 'https://p.test/a b', 'bitcoinQR' => 'https://p.test/a\\b']) && null === $qr(['lightningQR' => 'https://p.test/<x']));
+t('rq unknown key dropped', null === $qr(['evilQR' => 'https://pay.test/q.png']));
+t('rq nested/non-string dropped', null === $qr(['lightningQR' => ['https://pay.test/q.png'], 'bip21QR' => 5, 'bitcoinQR' => null]));
+t('rq mixed: only valid kept', ['bip21QR' => 'data:image/png;base64,B'] === $qr(['lightningQR' => '<svg>', 'bip21QR' => 'data:image/png;base64,B', 'x' => 'https://a.test/']));
+t('rq all dropped: no qrCodes key', !array_key_exists('qrCodes', capture_reply('btcpay', ['id' => 'q', 'checkoutLink' => 'https://pay.test/i/q', 'qrCodes' => ['lightningQR' => 'x']])['details']));
+
+// Other fields: validated, not sanitized.
+$bip = 'bitcoin:bc1qar0srrr7xfkvy5l643lydnw9re59gtzzwf5mdq?amount=0.001&label=My%20Shop';
+$dd = capture_reply('coinsnap', ['id' => 'v', 'checkoutLink' => 'https://pay.test/i/v', 'bip21' => $bip, 'paymentLink' => 'lightning:lnbc1abc', 'lightningInvoice' => 'lnbc1abc', 'onchainAddress' => 'bc1qar0srrr7xfkvy5l643lydnw9re59gtzzwf5mdq'])['details'];
+t('rv BIP21 with %20 label byte-identical', ($dd['bip21'] ?? null) === $bip);
+t('rv valid fields kept', ($dd['paymentLink'] ?? '') === 'lightning:lnbc1abc' && ($dd['lightningInvoice'] ?? '') === 'lnbc1abc' && ($dd['onchainAddress'] ?? '') === 'bc1qar0srrr7xfkvy5l643lydnw9re59gtzzwf5mdq');
+foreach (['lightningInvoice', 'onchainAddress', 'bip21', 'paymentLink'] as $k) {
+    $dd = capture_reply('coinsnap', ['id' => 'v', 'checkoutLink' => 'https://pay.test/i/v', $k => '<script>alert(1)</script>'])['details'];
+    t("rv $k with script dropped", !array_key_exists($k, $dd));
+}
+$dd = capture_reply('coinsnap', ['id' => 'v', 'checkoutLink' => 'https://pay.test/i/v', 'lightningInvoice' => 'lnbc1 abc', 'bip21' => 'https://x.test', 'onchainAddress' => 'short', 'paymentLink' => 'javascript:alert(1)'])['details'];
+t('rv wrong format dropped', $dd === ['checkoutLink' => 'https://pay.test/i/v']);
+t('rv checkoutLink with markup dropped', !array_key_exists('checkoutLink', capture_reply('coinsnap', ['id' => 'v', 'checkoutLink' => 'https://pay.test/i/v"<b>'])['details'] ?? []));
+t('rv checkoutLink javascript: dropped', !array_key_exists('checkoutLink', capture_reply('coinsnap', ['id' => 'v', 'checkoutLink' => 'javascript:alert(1)'])['details'] ?? []));
+t('rv expiresAt digit string becomes int', 1712345678 === capture_reply('coinsnap', ['id' => 'v', 'checkoutLink' => 'https://pay.test/i/v', 'expiresAt' => '1712345678'])['details']['expiresAt']);
+t('rv expiresAt "soon" dropped', !array_key_exists('expiresAt', capture_reply('coinsnap', ['id' => 'v', 'checkoutLink' => 'https://pay.test/i/v', 'expiresAt' => 'soon'])['details']));
+$r = capture_reply('btcpay', ['id' => 'v', 'checkoutLink' => 'https://pay.test/i/v']);
+t('rv checkoutLink equals payment_url', $r['details']['checkoutLink'] === $r['payment_url']);
+
+// BTCPay with_details: second request only on ask.
+$pmurl = '/api/v1/stores/STOREID/invoices/invW/payment-methods';
+$mk = function ($pm, array $data) {
+    setup_api([]);
+    $GLOBALS['http'] = [['POST ', resp(200, ['id' => 'invW', 'checkoutLink' => 'https://pay.test/i/invW'])], ['GET ', $pm]];
+    return (new BTCPayProvider($GLOBALS['A']))->create_invoice(42, 1500, 'EUR', $data);
+};
+$list = [['paymentLink' => 'bitcoin:bc1qar0srrr7xfkvy5l643lydnw9re59gtzzwf5mdq?amount=0.001', 'destination' => 'bc1qar0srrr7xfkvy5l643lydnw9re59gtzzwf5mdq'], ['paymentLink' => 'lightning:LNBC10U1PABC', 'destination' => 'LNBC10U1PABC']];
+$r = $mk(resp(200, $list), []);
+t('wd absent: exactly one request (the POST)', 1 === count($GLOBALS['http_log']) && 0 === strpos($GLOBALS['http_log'][0], 'POST ') && $r['details'] === ['checkoutLink' => 'https://pay.test/i/invW']);
+$r = $mk(resp(200, $list), ['with_details' => true]);
+$d = $r['details'] ?? [];
+t('wd true: two requests, GET payment-methods of the new invoice', 2 === count($GLOBALS['http_log']) && 0 === strpos($GLOBALS['http_log'][1], 'GET ') && substr($GLOBALS['http_log'][1], -strlen('/invoices/invW/payment-methods')) === '/invoices/invW/payment-methods');
+t('wd true: paymentLink, lightningInvoice, bip21, onchainAddress', ($d['paymentLink'] ?? '') === 'lightning:LNBC10U1PABC' && ($d['lightningInvoice'] ?? '') === 'LNBC10U1PABC' && ($d['bip21'] ?? '') === $list[0]['paymentLink'] && ($d['onchainAddress'] ?? '') === 'bc1qar0srrr7xfkvy5l643lydnw9re59gtzzwf5mdq');
+t('wd true: invoice_id and payment_url as before', ($r['invoice_id'] ?? '') === 'invW' && ($r['payment_url'] ?? '') === 'https://pay.test/i/invW');
+$r = $mk(resp(200, [['paymentLink' => 'bitcoin:bc1qar0srrr7xfkvy5l643lydnw9re59gtzzwf5mdq', 'destination' => 'bc1qar0srrr7xfkvy5l643lydnw9re59gtzzwf5mdq']]), ['with_details' => true]);
+t('wd bitcoin only: bip21, onchainAddress and paymentLink, no lightningInvoice', ($r['details']['bip21'] ?? '') === 'bitcoin:bc1qar0srrr7xfkvy5l643lydnw9re59gtzzwf5mdq' && ($r['details']['paymentLink'] ?? '') === $r['details']['bip21'] && !isset($r['details']['lightningInvoice']));
+foreach (['500' => resp(500, 'boom'), 'WP_Error' => new WP_Error('x', 'y'), 'object' => resp(200, ['paymentLink' => 'lightning:lnbc1x']), 'not json' => resp(200, 'nope'), '404' => resp(404, $list)] as $name => $pm) {
+    $r = $mk($pm, ['with_details' => true]);
+    t("wd second call $name: invoice still returned, no error", ($r['invoice_id'] ?? '') === 'invW' && ($r['payment_url'] ?? '') === 'https://pay.test/i/invW' && !isset($r['error']) && ($r['details'] ?? null) === ['checkoutLink' => 'https://pay.test/i/invW']);
+}
+$r = $mk(resp(200, [['paymentLink' => 'lightning:lnbc1"><script>'], ['paymentLink' => '<b>x</b>', 'destination' => '<i>'], ['paymentLink' => 'https://pay.test/c/1']]), ['with_details' => true]);
+t('wd link with markup dropped; later valid link used', ($r['details'] ?? null) === ['checkoutLink' => 'https://pay.test/i/invW', 'paymentLink' => 'https://pay.test/c/1']);
+setup_api([]);
+$GLOBALS['http'] = [['POST ', resp(500, 'x')]];
+$r = (new BTCPayProvider($GLOBALS['A']))->create_invoice(42, 1500, 'EUR', ['with_details' => true]);
+t('wd create failed: empty result, no second call', [] === $r && 1 === count($GLOBALS['http_log']));
+$r = $mk(resp(200, $list), ['with_details' => true]);
+setup_api([]);
+$GLOBALS['http'] = [['POST ', resp(200, ['id' => 'invC', 'checkoutLink' => 'https://pay.test/i/invC'])]];
+(new CoinsnapProvider($GLOBALS['A']))->create_invoice(42, 1500, 'EUR', ['with_details' => true]);
+t('wd ignored on Coinsnap: one request', 1 === count($GLOBALS['http_log']));
 
 // ---------- Logger ----------
 $lg = new Logger('plugZ-logs', 'plugZ.log', 'debug');
