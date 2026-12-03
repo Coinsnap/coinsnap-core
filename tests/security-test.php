@@ -443,7 +443,7 @@ function reg_setup(string $prov, $list, $write = null, ?array $record = null) {
     $write = $write ?? resp(200, ['id' => 'NEW1', 'url' => 'x']);
     $capture = function ($url, $args) use ($write) {
         $b = json_decode($args['body'] ?? 'null', true);
-        $GLOBALS['sent'][] = ['method' => $args['method'], 'url' => $url, 'body' => $b];
+        $GLOBALS['sent'][] = ['method' => $args['method'], 'url' => $url, 'body' => $b, 'raw' => (string) ($args['body'] ?? '')];
         if (is_array($b) && isset($b['secret'])) { $GLOBALS['reg_secrets'][] = $b['secret']; }
         return is_callable($write) ? $write($url, $args) : $write;
     };
@@ -472,7 +472,7 @@ t('reg url() with the ngrok_url override', 'https://tun.ngrok.test/wp-json/plugR
 // No settings: nothing is asked.
 reset_state();
 $r = Registrar::ensure($R);
-t('reg no settings: not configured', false === $r['ok'] && false === $r['changed'] && 'not configured' === $r['reason']);
+t('reg no settings: not configured', false === $r['ok'] && false === $r['changed'] && 'not configured' === $r['reason'] && 0 === ($r["status"] ?? null));
 t('reg no settings: no HTTP call', [] === $GLOBALS['http_log']);
 t('reg no settings: last_error', 'not configured' === Registrar::last_error($R) && 'not configured' === ($GLOBALS['trans']['plugR_webhook_error'] ?? null));
 $GLOBALS['opts']['plugR_settings'] = ['payment_provider' => 'btcpay', 'btcpay_api_key' => 'k', 'btcpay_store_id' => 's'];
@@ -485,7 +485,7 @@ foreach (['coinsnap', 'btcpay'] as $prov) {
     reg_setup($prov, $empty_list[$prov]);
     $r = Registrar::ensure($R);
     $w = rec($prov);
-    t("reg $prov empty store: ok, changed", true === $r['ok'] && true === $r['changed'] && '' === $r['reason']);
+    t("reg $prov empty store: ok, changed", true === $r['ok'] && true === $r['changed'] && '' === $r['reason'] && 0 === ($r["status"] ?? null));
     t("reg $prov empty store: one POST to the store's webhooks", 1 === reqs('POST') && 1 === reqs('POST', '/stores/STORE_B/webhooks') && 0 === reqs('PUT') && 0 === reqs('DELETE'));
     t("reg $prov empty store: record id from the reply", 'NEW1' === ($w['id'] ?? null));
     t("reg $prov empty store: record secret is 64 hex", is_secret($w['secret'] ?? null));
@@ -548,6 +548,20 @@ foreach (['coinsnap', 'btcpay'] as $prov) {
     $r = Registrar::ensure($R);
     t("reg $prov old record, our URL under another id: one PUT to it", true === $r['changed'] && 1 === reqs('PUT') && 1 === reqs('PUT', '/webhooks/W9') && 0 === reqs('POST') && 'W9' === rec($prov)['id'] && is_secret(rec($prov)['secret']));
 
+    // Our URL changed (permalinks, ngrok_url): the record's own webhook is moved to the new URL, never a second one.
+    foreach (['another host' => 'https://old-host.test/wp-json/plugR/v1/webhook/' . $prov, 'plain permalinks' => 'https://shop.example.test/?rest_route=/plugR/v1/webhook/' . $prov] as $how => $old_url) {
+        reg_setup($prov, resp(200, [['id' => 'wh1', 'url' => $old_url]]), resp(200, ['id' => 'wh1', 'url' => $url]), ['id' => 'wh1', 'secret' => str_repeat('a7', 32), 'url' => $old_url, 'store_id' => 'STORE_B']);
+        $r = Registrar::ensure($R);
+        t("reg $prov URL moved ($how): one PUT to wh1 with our URL, no POST", true === $r['changed'] && 1 === reqs('PUT') && 1 === reqs('PUT', '/webhooks/wh1') && 0 === reqs('POST') && 0 === reqs('DELETE') && $url === (sent_body()['url'] ?? null));
+        t("reg $prov URL moved ($how): record url updated, new secret", $url === (rec($prov)['url'] ?? null) && 'wh1' === rec($prov)['id'] && is_secret(rec($prov)['secret']) && str_repeat('a7', 32) !== rec($prov)['secret']);
+    }
+    reg_setup($prov, resp(200, [['id' => 'wh1', 'url' => 'https://old-host.test/wp-json/plugR/v1/webhook/' . $prov], ['id' => 'wh2', 'url' => $url]]), resp(200, ['id' => 'wh2', 'url' => $url]), ['id' => 'wh1', 'secret' => str_repeat('a7', 32), 'store_id' => 'STORE_B']);
+    Registrar::ensure($R);
+    t("reg $prov URL moved, a webhook under our URL exists: one PUT to wh2, none to wh1, no POST", 1 === reqs('PUT') && 1 === reqs('PUT', '/webhooks/wh2') && 0 === reqs('PUT', '/webhooks/wh1') && 0 === reqs('POST') && 'wh2' === rec($prov)['id']);
+    reg_setup($prov, resp(200, [['id' => 'wh1', 'url' => 'https://old-host.test/wp-json/plugR/v1/webhook/' . $prov]]), null, ['id' => 'wh1', 'secret' => str_repeat('a7', 32), 'store_id' => 'STORE_A']);
+    Registrar::ensure($R);
+    t("reg $prov URL moved, record of another store: POST, wh1 untouched", 1 === reqs('POST') && 0 === reqs('PUT'));
+
     // Only another plugin's webhook (other namespace, or a URL that merely contains ours): POST, never touch theirs.
     $others = [['id' => 'OTHER', 'url' => 'https://shop.example.test/wp-json/plugO/v1/webhook/' . $prov], ['id' => 'OTHER2', 'url' => 'https://evil.test/?u=' . $url]];
     reg_setup($prov, resp(200, $others), null, ['id' => 'OTHER', 'secret' => str_repeat('c3', 32), 'url' => $url, 'store_id' => 'STORE_B']);
@@ -566,6 +580,15 @@ foreach (['coinsnap', 'btcpay'] as $prov) {
         t("reg $prov list $label: ok false, API unavailable", false === $r['ok'] && false === $r['changed'] && 'API unavailable' === $r['reason']);
         t("reg $prov list $label: no POST, no PUT, no DELETE", 1 === reqs('GET') && 0 === reqs('POST') && 0 === reqs('PUT') && 0 === reqs('DELETE'));
         t("reg $prov list $label: old record unchanged", $old === rec($prov));
+        t("reg $prov list $label: status", (null === $answer ? 0 : $answer['code']) === ($r["status"] ?? null));
+    }
+    t("reg $prov list 401: status 401", 401 === $bad['401']['code']);
+    // The list's message is logged, unless it repeats the API key or the saved secret.
+    foreach (['the API key' => $prov === 'btcpay' ? 'btk_KEY' : 'csk_KEY', 'the saved secret' => $old['secret']] as $what => $leak) {
+        reg_setup($prov, resp(401, ['message' => 'Unauthorized: ' . $leak]), null, $old);
+        reg_clear_logs();
+        $r = Registrar::ensure($R);
+        t("reg $prov list 401 echoing $what: API unavailable, status 401, not logged", 'API unavailable' === $r['reason'] && 401 === ($r["status"] ?? null) && false === strpos(log_text($R), $leak) && false !== strpos(log_text($R), 'webhook list failed status=401'));
     }
     t("reg $prov list failure: last_error", 'API unavailable' === Registrar::last_error($R));
 
@@ -575,11 +598,12 @@ foreach (['coinsnap', 'btcpay'] as $prov) {
     t("reg $prov POST refused: ok false, the provider's message", false === $r['ok'] && false === $r['changed'] && 'Webhook limit reached' === $r['reason']);
     t("reg $prov POST refused: last_error returns it", 'Webhook limit reached' === Registrar::last_error($R));
     t("reg $prov POST refused: record unchanged", $old === rec($prov) && 1 === reqs('POST'));
+    t("reg $prov POST refused: status 400", 400 === ($r["status"] ?? null));
     $GLOBALS['http'] = [['GET ', $empty_list[$prov]], ['POST ', resp(200, ['id' => 'NEW2'])]];
     t("reg $prov success after a refusal clears last_error", true === Registrar::ensure($R)['ok'] && '' === Registrar::last_error($R));
     reg_setup($prov, $empty_list[$prov], resp(403, ['message' => '<b>Store</b> limit ' . str_repeat('x', 400)]));
     $r = Registrar::ensure($R);
-    t("reg $prov refusal message: plain text, at most 300 characters", 300 === strlen($r['reason']) && 0 === strpos($r['reason'], 'Store limit x'));
+    t("reg $prov refusal message: plain text, at most 200 characters", 200 === strlen($r['reason']) && 0 === strpos($r['reason'], 'Store limit x') && 403 === ($r["status"] ?? null));
     reg_setup($prov, $empty_list[$prov], resp(422, [['path' => 'url', 'message' => 'Webhook URL must be a valid HTTPS URL.']]));
     t("reg $prov BTCPay-style validation error message", 'Webhook URL must be a valid HTTPS URL.' === Registrar::ensure($R)['reason']);
     reg_setup($prov, $empty_list[$prov], resp(400, ''));
@@ -589,6 +613,40 @@ foreach (['coinsnap', 'btcpay'] as $prov) {
     reg_setup($prov, $empty_list[$prov], function ($u, $a) { return resp(400, ['message' => 'bad body ' . $a['body']]); });
     $r = Registrar::ensure($R);
     t("reg $prov a refusal that echoes the secret is not shown", false === $r['ok'] && false === strpos($r['reason'], (string) (sent_body()['secret'] ?? 'x')) && false === strpos(Registrar::last_error($R), (string) (sent_body()['secret'] ?? 'x')));
+    // Nothing from a reply that repeats the secret just sent, the saved secret or the API key: decided on the raw body.
+    $secret_of = function ($a) { return (string) (json_decode($a['body'], true)['secret'] ?? ''); };
+    $echoes = [
+        'the secret, cut at 200 inside it' => function ($u, $a) use ($secret_of) { return resp(400, ['message' => str_repeat('u', 190) . $secret_of($a)]); },
+        'the secret outside the message' => function ($u, $a) use ($secret_of) { return resp(400, ['message' => 'Invalid webhook', 'echo' => $secret_of($a)]); },
+        'the saved secret' => resp(400, ['message' => 'Conflicts with ' . $old['secret']]),
+        'the API key' => resp(401, ['message' => 'Invalid API key ' . ($prov === 'btcpay' ? 'btk_KEY' : 'csk_KEY')]),
+        'the secret in a plain-text 500' => function ($u, $a) use ($secret_of) { return resp(500, 'Internal error while saving ' . $secret_of($a)); },
+    ];
+    foreach ($echoes as $what => $reply) {
+        reg_setup($prov, $empty_list[$prov], $reply, $old);
+        reg_clear_logs();
+        $r = Registrar::ensure($R);
+        $sent_secret = (string) (sent_body()['secret'] ?? 'x');
+        $l = log_text($R);
+        t("reg $prov reply echoing $what: refused", false === $r['ok'] && 'refused' === $r['reason'] && 'refused' === Registrar::last_error($R) && $old === rec($prov));
+        t("reg $prov reply echoing $what: nothing of the body logged", false === strpos($l, substr($sent_secret, 0, 8)) && false === strpos($l, 'uuuuuuuu') && false === strpos($l, 'KEY') && false === strpos($l, substr($old['secret'], 0, 8)) && false !== strpos($l, 'message=refused'));
+    }
+    // The real shape: the provider echoes the request body, and a long URL puts the 200-character cut inside the secret.
+    if ($prov === 'coinsnap') {
+        $echo_body = function ($u, $a) { return resp(400, ['message' => 'Invalid webhook: ' . $a['body']]); };
+        reg_setup($prov, $empty_list[$prov], $echo_body);
+        Registrar::ensure($R);
+        $pos = strlen('Invalid webhook: ') + (int) strpos($GLOBALS['sent'][0]['raw'] ?? '', (string) sent_body()['secret']);
+        reg_setup($prov, $empty_list[$prov], $echo_body);
+        $GLOBALS['opts']['plugR_settings']['ngrok_url'] = 'https://t' . str_repeat('x', max(0, 190 - $pos)) . '.ngrok.test';
+        reg_clear_logs();
+        $r = Registrar::ensure($R);
+        $sent_secret = (string) sent_body()['secret'];
+        $at = strlen('Invalid webhook: ') + (int) strpos($GLOBALS['sent'][0]['raw'], $sent_secret);
+        t("reg $prov long URL: the cut lands inside the secret (precondition)", $at < 200 && $at + 64 > 200);
+        t("reg $prov long URL echo: refused, no prefix of the secret anywhere", 'refused' === $r['reason'] && false === strpos(Registrar::last_error($R), substr($sent_secret, 0, 6)) && false === strpos(log_text($R), substr($sent_secret, 0, 6)));
+    }
+
     reg_setup($prov, resp(200, [['id' => 'W1', 'url' => $url]]), resp(400, ['message' => "Webhook doesn't exist"]), $old);
     $r = Registrar::ensure($R, true);
     t("reg $prov PUT refused: message, record unchanged", "Webhook doesn't exist" === $r['reason'] && $old === rec($prov) && 1 === reqs('PUT'));

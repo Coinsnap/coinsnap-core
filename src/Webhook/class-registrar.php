@@ -39,7 +39,7 @@ class Registrar {
 	private const NO_WEBHOOKS = 'No webhooks found.';
 
 	/** Longest provider message passed on to the admin. */
-	private const MAX_REASON = 300;
+	private const MAX_REASON = 200;
 
 	/**
 	 * Make sure the provider has this plugin's webhook with a secret the site knows.
@@ -48,14 +48,18 @@ class Registrar {
 	 * (same id, same store, a secret), nothing changes unless $force. A record without store_id (written
 	 * before store_id existed) that names it also matches: the store, and the url if empty, are added to
 	 * the record without any API write, and the secret is kept. Otherwise that webhook is updated
-	 * (PUT), or one is created (POST), with a new secret, and the record is saved. A list that can't be
-	 * read never leads to a create or update. Nothing is ever deleted.
+	 * (PUT), or one is created (POST), with a new secret, and the record is saved. When no webhook has
+	 * url() but the record's own webhook is listed under an older URL of this plugin's route (permalinks
+	 * or ngrok_url changed), that webhook is moved to url() with a PUT instead of creating a second one.
+	 * A list that can't be read never leads to a create or update. Nothing is ever deleted.
 	 *
 	 * @param PluginInstance $instance Plugin config.
 	 * @param bool           $force    Replace the secret even when everything matches.
-	 * @return array { ok: bool, changed: bool, reason: string } reason is '' on success, else the
-	 *               provider's message (plain text, at most 300 characters), 'not configured',
-	 *               'API unavailable' or 'refused'.
+	 * @return array { ok: bool, changed: bool, reason: string, status: int } reason is '' on success, else
+	 *               the provider's message (plain text, at most 200 characters), 'not configured',
+	 *               'API unavailable' or 'refused'. A reply that contains the secret, the saved secret
+	 *               or the API key gives 'refused'. status is the HTTP status of the answer that refused or
+	 *               could not be read, 0 for a network error or when nothing was refused.
 	 */
 	public static function ensure( PluginInstance $instance, bool $force = false ): array {
 		$cfg = self::config( $instance );
@@ -64,24 +68,27 @@ class Registrar {
 		}
 		$url = self::url( $instance, $cfg['provider'] );
 
+		$record = self::record( $instance, $cfg['provider'] );
 		$answer = self::api( $cfg, 'GET', '' );
 		$list   = self::list_from( $cfg['provider'], $answer );
 		if ( null === $list ) {
 			// An API error is never "no webhook": create nothing, keep the record.
-			self::log( $instance, 'error', 'webhook list failed', $answer );
-			return self::fail( $instance, self::API_UNAVAILABLE );
+			self::log( $instance, 'error', 'webhook list failed', $answer, self::message( $answer['body'], self::known_secrets( $cfg, $record ) ) );
+			return self::fail( $instance, self::API_UNAVAILABLE, $answer['code'] );
 		}
 
-		$record   = self::record( $instance, $cfg['provider'] );
 		$existing = self::find( $list, $url, $record );
 		if ( '' !== $existing && ! $force && self::record_matches( $record, $existing, $cfg['store_id'] ) ) {
 			if ( ! isset( $record['store_id'] ) || '' === $record['store_id'] ) {
 				self::bind_old_record( $instance, $cfg, $url, $record );
 			}
 			delete_transient( self::error_key( $instance ) );
-			return array( 'ok' => true, 'changed' => false, 'reason' => '' );
+			return array( 'ok' => true, 'changed' => false, 'reason' => '', 'status' => 0 );
 		}
-		return self::register( $instance, $cfg, $url, $existing );
+		if ( '' === $existing ) {
+			$existing = self::moved_webhook( $list, $record, $cfg['store_id'], '/' . $instance->rest_namespace() . '/webhook/' . $cfg['provider'] );
+		}
+		return self::register( $instance, $cfg, $url, $existing, $record );
 	}
 
 	/**
@@ -169,7 +176,7 @@ class Registrar {
 	/**
 	 * Create (POST) or update (PUT) the webhook with a new secret, and save the record.
 	 */
-	private static function register( PluginInstance $instance, array $cfg, string $url, string $existing ): array {
+	private static function register( PluginInstance $instance, array $cfg, string $url, string $existing, array $record ): array {
 		$secret = bin2hex( random_bytes( 32 ) );
 		$body   = self::webhook_body( $instance, $cfg['provider'], $url, $secret );
 		$answer = ( '' !== $existing )
@@ -182,9 +189,9 @@ class Registrar {
 			$id = (string) $reply['id'];
 		}
 		if ( $answer['code'] < 200 || $answer['code'] >= 300 || '' === $id ) {
-			$reason = self::reason( $answer, $secret );
+			$reason = self::reason( $answer, array_merge( array( $secret ), self::known_secrets( $cfg, $record ) ) );
 			self::log( $instance, 'error', ( '' !== $existing ? 'webhook update failed' : 'webhook create failed' ), $answer, $reason );
-			return self::fail( $instance, $reason );
+			return self::fail( $instance, $reason, $answer['code'] );
 		}
 
 		// The secret the provider will sign with: the one in the reply when it carries one, else the one sent.
@@ -203,7 +210,7 @@ class Registrar {
 		);
 		delete_transient( self::error_key( $instance ) );
 		self::log( $instance, 'info', ( '' !== $existing ? 'webhook updated' : 'webhook created' ), $answer );
-		return array( 'ok' => true, 'changed' => true, 'reason' => '' );
+		return array( 'ok' => true, 'changed' => true, 'reason' => '', 'status' => 0 );
 	}
 
 	/**
@@ -303,6 +310,25 @@ class Registrar {
 		return $found;
 	}
 
+	/**
+	 * The record's own webhook when it is listed under another URL of this plugin's route (the site's URL
+	 * changed), for this store or for no store; '' otherwise. Another plugin's webhook is never taken.
+	 */
+	private static function moved_webhook( array $list, array $record, string $store_id, string $route ): string {
+		$id    = ( isset( $record['id'] ) && is_string( $record['id'] ) ) ? $record['id'] : '';
+		$bound = $record['store_id'] ?? '';
+		if ( '' === $id || ( '' !== $bound && $bound !== $store_id ) ) {
+			return '';
+		}
+		foreach ( $list as $webhook ) {
+			$listed = rtrim( $webhook['url'], '/' );
+			if ( $webhook['id'] === $id && substr( $listed, -strlen( $route ) ) === $route ) {
+				return $id;
+			}
+		}
+		return '';
+	}
+
 	private static function record( PluginInstance $instance, string $provider ): array {
 		$all = get_option( $instance->webhook_key() );
 		return ( is_array( $all ) && isset( $all[ $provider ] ) && is_array( $all[ $provider ] ) ) ? $all[ $provider ] : array();
@@ -371,23 +397,66 @@ class Registrar {
 		);
 	}
 
+	/** The API key and the saved secret: a reply that contains either is never shown or logged. */
+	private static function known_secrets( array $cfg, array $record ): array {
+		$secret = ( isset( $record['secret'] ) && is_string( $record['secret'] ) ) ? $record['secret'] : '';
+		return array( $cfg['api_key'], $secret );
+	}
+
 	/**
-	 * Why a create/update failed, for the admin: the provider's message as plain text (at most 300
-	 * characters), or a fixed reason. A message that repeats the secret is never passed on.
+	 * Why a create/update failed, for the admin: the provider's message as plain text (at most 200
+	 * characters), or a fixed reason; 'refused' when the reply contains any of $secrets.
 	 */
-	private static function reason( array $answer, string $secret ): string {
-		$message = self::message( $answer['body'] );
+	private static function reason( array $answer, array $secrets ): string {
+		if ( self::contains_any( $answer['body'], $secrets ) ) {
+			return self::REFUSED;
+		}
+		$message = self::message( $answer['body'], $secrets );
 		if ( '' !== $message ) {
-			return false === strpos( $message, $secret ) ? $message : self::REFUSED;
+			return $message;
 		}
 		return ( 0 === $answer['code'] || $answer['code'] >= 500 || $answer['code'] < 300 ) ? self::API_UNAVAILABLE : self::REFUSED;
 	}
 
 	/**
-	 * The provider's message in a reply body: message, error, errors[0].message, or [0].message (BTCPay
-	 * validation errors). Plain text, at most 300 characters; '' if none.
+	 * Whether the raw body, before any decoding, sanitising or cutting, or any string in its decoded JSON
+	 * (escapes undone) contains one of $needles.
 	 */
-	private static function message( string $body ): string {
+	private static function contains_any( string $body, array $needles ): bool {
+		$haystacks = array( $body );
+		$decoded   = json_decode( $body, true );
+		if ( is_array( $decoded ) ) {
+			array_walk_recursive(
+				$decoded,
+				function ( $value ) use ( &$haystacks ) {
+					if ( is_string( $value ) ) {
+						$haystacks[] = $value;
+					}
+				}
+			);
+		}
+		foreach ( $needles as $needle ) {
+			if ( ! is_string( $needle ) || '' === $needle ) {
+				continue;
+			}
+			foreach ( $haystacks as $haystack ) {
+				if ( false !== strpos( $haystack, $needle ) ) {
+					return true;
+				}
+			}
+		}
+		return false;
+	}
+
+	/**
+	 * The provider's message in a reply body: message, error, errors[0].message, or [0].message (BTCPay
+	 * validation errors). Plain text, at most 200 characters; '' if none, or if the body contains any of
+	 * $secrets (checked on the raw body first).
+	 */
+	private static function message( string $body, array $secrets ): string {
+		if ( self::contains_any( $body, $secrets ) ) {
+			return '';
+		}
 		$b          = json_decode( $body, true );
 		$candidates = is_array( $b )
 			? array( $b['message'] ?? null, $b['error'] ?? null, $b['errors'][0]['message'] ?? null, $b[0]['message'] ?? null )
@@ -400,9 +469,9 @@ class Registrar {
 		return '';
 	}
 
-	private static function fail( PluginInstance $instance, string $reason ): array {
+	private static function fail( PluginInstance $instance, string $reason, int $status = 0 ): array {
 		set_transient( self::error_key( $instance ), $reason, DAY_IN_SECONDS );
-		return array( 'ok' => false, 'changed' => false, 'reason' => $reason );
+		return array( 'ok' => false, 'changed' => false, 'reason' => $reason, 'status' => $status );
 	}
 
 	private static function error_key( PluginInstance $instance ): string {
@@ -410,13 +479,10 @@ class Registrar {
 	}
 
 	/**
-	 * Log the outcome with the HTTP status and, on failure, the reason shown to the admin.
-	 * Never the secret, the API key or the request body.
+	 * Log the outcome with the HTTP status and, on failure, $reason (already checked for secrets).
+	 * Never the secret, the API key or the request or reply body.
 	 */
 	private static function log( PluginInstance $instance, string $level, string $what, array $answer, string $reason = '' ): void {
-		if ( 'error' === $level && '' === $reason ) {
-			$reason = self::message( $answer['body'] );
-		}
 		$line   = sprintf( 'webhook registration: %s status=%d', $what, $answer['code'] );
 		$line  .= ( 'error' === $level ) ? ' message=' . ( '' !== $reason ? $reason : '-' ) : '';
 		$logger = new Logger(
