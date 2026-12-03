@@ -73,6 +73,83 @@ final class InvoiceMetadata {
 	}
 
 	/**
+	 * The return URL and redirect flag from $invoice_data (keys redirect_url, redirect_automatically).
+	 *
+	 * The URL is used only when it is an http/https URL whose host equals the host of home_url():
+	 * a payment page must not send the buyer to another site. Anything else gives ''.
+	 * 'automatic' is the caller's flag as a bool; true when a URL is used and no flag was given;
+	 * null (send nothing) when there is neither a URL nor a flag.
+	 *
+	 * @param array $invoice_data Invoice data passed to create_invoice().
+	 * @return array{url: string, automatic: ?bool}
+	 */
+	public static function redirect( array $invoice_data ): array {
+		$url  = '';
+		$cand = $invoice_data['redirect_url'] ?? '';
+		if ( is_string( $cand ) ) {
+			$cand = trim( $cand );
+			// No whitespace, control characters or backslashes: browsers and parsers read those differently.
+			if ( '' !== $cand && ! preg_match( '/[\x00-\x20\x7f\\\\]/', $cand ) ) {
+				$parts = wp_parse_url( $cand );
+				$home  = wp_parse_url( home_url() );
+				if ( is_array( $parts ) && is_array( $home ) && isset( $parts['scheme'], $parts['host'], $home['host'] )
+					&& in_array( strtolower( $parts['scheme'] ), array( 'http', 'https' ), true )
+					&& strtolower( $parts['host'] ) === strtolower( $home['host'] ) ) {
+					$url = $cand;
+				}
+			}
+		}
+
+		$automatic = null;
+		if ( isset( $invoice_data['redirect_automatically'] ) ) {
+			$automatic = filter_var( $invoice_data['redirect_automatically'], FILTER_VALIDATE_BOOLEAN, FILTER_NULL_ON_FAILURE );
+		}
+		if ( null === $automatic && '' !== $url ) {
+			$automatic = true;
+		}
+
+		return array(
+			'url'       => $url,
+			'automatic' => $automatic,
+		);
+	}
+
+	/**
+	 * The payment details of a create-invoice reply that the plugin may show to the buyer.
+	 *
+	 * Only lightningInvoice, onchainAddress, bip21, qrCodes, paymentLink, checkoutLink and expiresAt
+	 * are taken, and only when present and not empty. Strings go through sanitize_text_field;
+	 * qrCodes stays an array of its string entries (they may be data URIs or markup, the plugin escapes them).
+	 *
+	 * @param array $reply Decoded reply of the provider.
+	 * @return array
+	 */
+	public static function details( array $reply ): array {
+		$out = array();
+		foreach ( array( 'lightningInvoice', 'onchainAddress', 'bip21', 'paymentLink', 'checkoutLink', 'expiresAt' ) as $key ) {
+			if ( ! isset( $reply[ $key ] ) ) {
+				continue;
+			}
+			$value = $reply[ $key ];
+			if ( is_string( $value ) ) {
+				$value = sanitize_text_field( $value );
+			} elseif ( ! is_int( $value ) && ! is_float( $value ) ) {
+				continue;
+			}
+			if ( '' !== $value ) {
+				$out[ $key ] = $value;
+			}
+		}
+		if ( isset( $reply['qrCodes'] ) && is_array( $reply['qrCodes'] ) ) {
+			$codes = array_filter( $reply['qrCodes'], 'is_string' );
+			if ( array() !== $codes ) {
+				$out['qrCodes'] = $codes;
+			}
+		}
+		return $out;
+	}
+
+	/**
 	 * A scalar as a trimmed string; anything else as ''.
 	 *
 	 * @param mixed $value Value.

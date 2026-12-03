@@ -265,7 +265,7 @@ class CoinsnapProvider implements PaymentProviderInterface {
 	 * @param int    $amount       Amount.
 	 * @param string $currency     Currency code.
 	 * @param array  $invoice_data Invoice data.
-	 * @return array { invoice_id: string, payment_url: string, expires_at?: int }
+	 * @return array { invoice_id: string, payment_url: string, details: array, expires_at?: int }
 	 */
 	public function create_invoice( int $form_id, int $amount, string $currency, array $invoice_data ): array {
 		$settings = $this->get_settings();
@@ -315,6 +315,13 @@ class CoinsnapProvider implements PaymentProviderInterface {
 		if ( '' !== $invoice['buyer_email'] ) {
 			$payload['buyerEmail'] = $invoice['buyer_email'];
 		}
+		$redirect = \CoinsnapCore\Util\InvoiceMetadata::redirect( $invoice_data );
+		if ( '' !== $redirect['url'] ) {
+			$payload['redirectUrl'] = $redirect['url'];
+		}
+		if ( null !== $redirect['automatic'] ) {
+			$payload['redirectAutomatically'] = $redirect['automatic'];
+		}
 
 		$args = array(
 			'method'  => 'POST',
@@ -356,6 +363,7 @@ class CoinsnapProvider implements PaymentProviderInterface {
 					return array(
 						'invoice_id'  => $invoice_id,
 						'payment_url' => $payment_url,
+						'details'     => \CoinsnapCore\Util\InvoiceMetadata::details( $body ),
 					);
 				}
 			}
