@@ -244,6 +244,14 @@ $cases615 = [
     ['btcpay', '200 not json', resp(200, 'not json'), true],
     ['btcpay', '200 empty body', resp(200, ''), true],
     ['btcpay', '200 object body', resp(200, ['message' => 'x']), true],
+    ['coinsnap', '200 empty object {}', resp(200, '{}'), true],
+    ['btcpay', '200 empty object {}', resp(200, '{}'), true],
+    ['coinsnap', '200 empty object with whitespace', resp(200, " \n{ }"), true],
+    ['btcpay', '200 empty object with whitespace', resp(200, " \n{ }"), true],
+    ['coinsnap', '200 "[]" body', resp(200, '[]'), false],
+    ['btcpay', '200 "[]" body', resp(200, '[]'), false],
+    ['coinsnap', '200 "[]" body with whitespace', resp(200, "\n [ ] \n"), false],
+    ['btcpay', '200 "[]" body with whitespace', resp(200, "\n [ ] \n"), false],
 ];
 foreach ($cases615 as [$prov, $label, $answer, $expect]) {
     [$res, $clean] = cw615($prov, $answer);

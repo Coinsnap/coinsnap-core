@@ -151,9 +151,10 @@ class BTCPayProvider implements PaymentProviderInterface {
 				return true; // Not a readable list (401, 403, 429, any 4xx): unknown, not missing. BTCPay answers 200 [] for no webhooks.
 			}
 
-			$storeWebhooks = json_decode( wp_remote_retrieve_body( $res ), true );
-			// A readable list: every element is an array with string id and url (an object body is not one).
-			$readable = is_array( $storeWebhooks );
+			$body          = (string) wp_remote_retrieve_body( $res );
+			$storeWebhooks = json_decode( $body, true );
+			// A readable list: a JSON array (`{}` decodes to an empty array too, but is an object), every element an array with string id and url.
+			$readable = is_array( $storeWebhooks ) && '[' === substr( ltrim( $body ), 0, 1 );
 			if ( $readable ) {
 				foreach ( $storeWebhooks as $item ) {
 					if ( ! is_array( $item ) || ! isset( $item['id'], $item['url'] ) || ! is_string( $item['id'] ) || ! is_string( $item['url'] ) ) {
