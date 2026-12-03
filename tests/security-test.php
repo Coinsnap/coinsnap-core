@@ -1122,5 +1122,199 @@ $GLOBALS['wpdb']->throw_on = 'SHOW TABLES';
 t('reg purge: an exception in purge() does not change a failure', $expect === Registrar::ensure($R) && 'not configured' === $expect['reason']);
 $GLOBALS['wpdb']->throw_on = '';
 
+// ---------- settings save, BTCPay setup ----------
+// Saving keeps what the form did not send; a typed or pasted BTCPay key is checked with BTCPay like the
+// "Connect" wizard's key; the wizard connects the webhook at its end.
+$ERR_RIGHTS = 'This BTCPay API key has more rights than the plugin needs, or not the ones it needs. Create it with the "Connect" button.';
+$ERR_REACH  = 'BTCPay Server could not be reached to check the API key. Nothing was changed.';
+$KEY_URL    = 'GET https://btc.test/api/v1/api-keys/current';
+function perms(string $store, array $extra = []): array { return array_merge(array_map(function ($p) use ($store) { return $p . ':' . $store; }, BTCPayAuthorizer::REQUIRED_PERMISSIONS), $extra); }
+// Logged requests whose "METHOD url" starts with $prefix.
+function starts(string $prefix): int { return count(array_filter($GLOBALS['http_log'], function ($e) use ($prefix) { return strpos($e, $prefix) === 0; })); }
+function ss_setup(array $stored = []) {
+    reset_state();
+    $GLOBALS['settings_errors'] = [];
+    $GLOBALS['opts']['plugA_settings'] = array_merge(['payment_provider' => 'btcpay', 'btcpay_host' => 'https://btc.test', 'btcpay_api_key' => 'btk_OLDKEY', 'btcpay_store_id' => 'STORE_B'], $stored);
+}
+// BTCPay answers the key check with $answer; the Authorization header sent is kept.
+function key_answer($answer) {
+    $GLOBALS['key_auth'] = [];
+    $GLOBALS['http'] = [['GET https://btc.test/api/v1/api-keys/current', function ($url, $args) use ($answer) { $GLOBALS['key_auth'][] = $args['headers']['Authorization'] ?? ''; return $answer; }],
+                        ['GET https://new.test/api/v1/api-keys/current', function ($url, $args) use ($answer) { return $answer; }]];
+}
+function errs(): array { return array_map(function ($e) { return $e[2]; }, $GLOBALS['settings_errors']); }
+
+// Keys the form did not send keep their stored values.
+reset_state();
+$GLOBALS['opts']['plugA_settings'] = ['theme' => 'dark', 'log_level' => 'debug', 'coinsnap_store_id' => 'S', 'coinsnap_api_key' => 'csk_STORED', 'ngrok_url' => 'https://tun.test'];
+$s = SettingsPage::sanitize_for($A, ['coinsnap_store_id' => 'T']);
+t('ss: form without theme keeps theme', 'dark' === ($s['theme'] ?? null));
+t('ss: form without log_level keeps log_level', 'debug' === ($s['log_level'] ?? null));
+t('ss: submitted store saved', 'T' === ($s['coinsnap_store_id'] ?? null));
+t('ss: absent API key and ngrok_url kept', 'csk_STORED' === ($s['coinsnap_api_key'] ?? null) && 'https://tun.test' === ($s['ngrok_url'] ?? null));
+t('ss: forced value stays forced', false === $s['disable_webhook_verification']);
+$s = SettingsPage::sanitize_for($A, ['coinsnap_store_id' => '', 'ngrok_url' => '']);
+t('ss: a field sent empty is cleared', '' === ($s['coinsnap_store_id'] ?? null) && '' === ($s['ngrok_url'] ?? null) && 'dark' === ($s['theme'] ?? null));
+$s = SettingsPage::sanitize_for($A, ['coinsnap_api_key' => '']);
+t('ss: an empty API key field still keeps the key', 'csk_STORED' === $s['coinsnap_api_key']);
+t('ss: no settings error for a plain save', [] === $GLOBALS['settings_errors']);
+t('ss: no key check without a BTCPay key', 0 === starts('GET ') && [] === $GLOBALS['http_log']);
+
+// A pasted BTCPay key with exactly the four permissions for one store: saved.
+ss_setup();
+key_answer(resp(200, ['permissions' => perms('STORE_B')]));
+$s = SettingsPage::sanitize_for($A, ['btcpay_api_key' => 'btk_NEWKEY']);
+t('ss key: good key saved', 'btk_NEWKEY' === $s['btcpay_api_key']);
+t('ss key: BTCPay asked once, with the new key', 1 === starts($KEY_URL) && ['token btk_NEWKEY'] === $GLOBALS['key_auth']);
+t('ss key: good key, no settings error', [] === $GLOBALS['settings_errors']);
+t('ss key: one way of asking BTCPay', perms('STORE_B') === BTCPayAuthorizer::key_permissions('https://btc.test/', 'btk_NEWKEY'));
+
+// More rights than needed: not saved, the old key stays, the error says so.
+ss_setup();
+key_answer(resp(200, ['permissions' => perms('STORE_B', ['btcpay.store.cancreatenonapprovedpullpayments:STORE_B'])]));
+$s = SettingsPage::sanitize_for($A, ['btcpay_api_key' => 'btk_NEWKEY']);
+t('ss key: pull-payment key not saved, old kept', 'btk_OLDKEY' === $s['btcpay_api_key']);
+t('ss key: pull-payment key error text', [$ERR_RIGHTS] === errs());
+t('ss key: error is for this option', 'plugA_settings' === $GLOBALS['settings_errors'][0][0] && 'error' === $GLOBALS['settings_errors'][0][3]);
+t('ss key: request was made', 1 === starts($KEY_URL));
+foreach (['unrestricted' => ['unrestricted'], 'missing one' => array_slice(perms('STORE_B'), 0, 3), 'two stores' => array_merge(perms('STORE_B'), ['btcpay.store.canviewinvoices:STORE_C'])] as $name => $p) {
+    ss_setup();
+    key_answer(resp(200, ['permissions' => $p]));
+    $s = SettingsPage::sanitize_for($A, ['btcpay_api_key' => 'btk_NEWKEY']);
+    t("ss key: $name key refused", 'btk_OLDKEY' === $s['btcpay_api_key'] && [$ERR_RIGHTS] === errs());
+}
+// A key BTCPay does not accept (401) is refused the same way.
+ss_setup();
+key_answer(resp(401, ['code' => 'unauthenticated']));
+$s = SettingsPage::sanitize_for($A, ['btcpay_api_key' => 'btk_NEWKEY']);
+t('ss key: 401 refused, old kept', 'btk_OLDKEY' === $s['btcpay_api_key'] && [$ERR_RIGHTS] === errs());
+// A key for another store than the one in the settings is refused; with no store saved, the key's store is taken.
+ss_setup();
+key_answer(resp(200, ['permissions' => perms('STORE_C')]));
+$s = SettingsPage::sanitize_for($A, ['btcpay_api_key' => 'btk_NEWKEY']);
+t('ss key: key for another store refused', 'btk_OLDKEY' === $s['btcpay_api_key'] && 'STORE_B' === $s['btcpay_store_id'] && [$ERR_RIGHTS] === errs());
+ss_setup(['btcpay_store_id' => '']);
+key_answer(resp(200, ['permissions' => perms('STORE_C')]));
+$s = SettingsPage::sanitize_for($A, ['btcpay_api_key' => 'btk_NEWKEY']);
+t('ss key: no store saved, the key\'s store is used', 'btk_NEWKEY' === $s['btcpay_api_key'] && 'STORE_C' === $s['btcpay_store_id'] && [] === errs());
+ss_setup();
+key_answer(resp(200, ['permissions' => perms('STORE_C')]));
+$s = SettingsPage::sanitize_for($A, ['btcpay_api_key' => 'btk_NEWKEY', 'btcpay_store_id' => 'STORE_C']);
+t('ss key: store submitted with the key matches', 'btk_NEWKEY' === $s['btcpay_api_key'] && 'STORE_C' === $s['btcpay_store_id'] && [] === errs());
+
+// BTCPay cannot be reached: not saved, the old key stays.
+foreach (['500' => resp(500, 'oops'), 'WP_Error' => new WP_Error('http', 'timeout'), 'unreadable 200' => resp(200, 'not json')] as $name => $answer) {
+    ss_setup();
+    key_answer($answer);
+    $s = SettingsPage::sanitize_for($A, ['btcpay_api_key' => 'btk_NEWKEY']);
+    t("ss key: $name not saved, old kept", 'btk_OLDKEY' === $s['btcpay_api_key']);
+    t("ss key: $name error text", [$ERR_REACH] === errs());
+}
+// The server URL in the form is the one asked; a refused key is never kept for a new server.
+ss_setup();
+key_answer(resp(200, ['permissions' => perms('STORE_B')]));
+$s = SettingsPage::sanitize_for($A, ['btcpay_api_key' => 'btk_NEWKEY', 'btcpay_host' => 'https://new.test']);
+t('ss key: submitted host is asked', 1 === starts('GET https://new.test/api/v1/api-keys/current') && 0 === starts($KEY_URL) && 'btk_NEWKEY' === $s['btcpay_api_key']);
+ss_setup();
+key_answer(resp(500, 'oops'));
+$s = SettingsPage::sanitize_for($A, ['btcpay_api_key' => 'btk_NEWKEY', 'btcpay_host' => 'https://new.test']);
+t('ss key: refused on a new server, old key not kept', '' === $s['btcpay_api_key'] && [$ERR_REACH] === errs());
+// No BTCPay server at all: nothing is asked, nothing saved.
+ss_setup(['btcpay_host' => '', 'btcpay_api_key' => '']);
+key_answer(resp(200, ['permissions' => perms('STORE_B')]));
+$s = SettingsPage::sanitize_for($A, ['btcpay_api_key' => 'btk_NEWKEY']);
+t('ss key: no server, not saved', '' === $s['btcpay_api_key'] && [$ERR_REACH] === errs() && [] === $GLOBALS['http_log']);
+
+// The check runs only for a new, non-empty BTCPay key.
+foreach (['empty key' => ['btcpay_api_key' => ''], 'same key' => ['btcpay_api_key' => 'btk_OLDKEY'], 'coinsnap key' => ['coinsnap_api_key' => 'csk_NEW'], 'no key field' => ['btcpay_store_id' => 'STORE_B']] as $name => $in) {
+    ss_setup();
+    key_answer(resp(500, 'oops'));
+    $s = SettingsPage::sanitize_for($A, $in);
+    t("ss key: $name, no request", 0 === starts($KEY_URL) && 0 === starts('GET '));
+    t("ss key: $name, old BTCPay key kept, no error", 'btk_OLDKEY' === $s['btcpay_api_key'] && [] === $GLOBALS['settings_errors']);
+}
+t('ss key: coinsnap key saved unchecked', 'csk_NEW' === SettingsPage::sanitize_for($A, ['coinsnap_api_key' => 'csk_NEW'])['coinsnap_api_key']);
+// No key in any settings error.
+$all_errs = '';
+foreach ([resp(500, 'x'), resp(200, ['permissions' => ['unrestricted']])] as $answer) {
+    ss_setup(); key_answer($answer);
+    SettingsPage::sanitize_for($A, ['btcpay_api_key' => 'btk_NEWKEY']);
+    $all_errs .= implode('|', errs());
+}
+t('ss key: no key in a settings error', '' !== $all_errs && strpos($all_errs, 'btk_') === false);
+
+// Changing store or provider leaves the webhook record; is_connected() turns false and ensure() fixes it.
+reg_setup('coinsnap', $empty_list['coinsnap']);
+Registrar::ensure($R);
+$record = get_option('plugR_webhook');
+t('ss hook: connected before', Registrar::is_connected($R) && is_array($record));
+$GLOBALS['opts']['plugR_settings'] = SettingsPage::sanitize_for($R, ['coinsnap_store_id' => 'STORE_C']);
+t('ss hook: store change keeps the record', $record === get_option('plugR_webhook'));
+t('ss hook: store change, not connected', false === Registrar::is_connected($R));
+$GLOBALS['opts']['plugR_settings'] = SettingsPage::sanitize_for($R, ['payment_provider' => 'btcpay', 'btcpay_store_id' => 'STORE_D']);
+t('ss hook: provider and BTCPay store change keep the record', $record === get_option('plugR_webhook'));
+$GLOBALS['opts']['plugR_settings'] = SettingsPage::sanitize_for($R, ['payment_provider' => 'coinsnap']);
+t('ss hook: ensure() reconnects', true === Registrar::ensure($R)['ok'] && Registrar::is_connected($R) && 'STORE_C' === rec('coinsnap')['store_id']);
+
+// The "Connect" wizard: a working key is saved, then the webhook is connected with force.
+$hook_b = Registrar::url($R, 'btcpay');
+function wizard(PluginInstance $inst, array $routes, string $key = 'btk_WIZ'): string {
+    $GLOBALS['http'] = $routes;
+    $GLOBALS['http_log'] = [];
+    $GLOBALS['trans'][BTCPayAuthorizer::state_key('ST1')] = 'https://btc.test';
+    $_GET['state'] = 'ST1'; $_POST['apiKey'] = $key;
+    $GLOBALS['wp_query'] = (object) ['query_vars' => [$inst->get('btcpay_callback_endpoint') => true]];
+    $GLOBALS['actions']['template_redirect'] = [];
+    BTCPayAuthorizer::register_callback($inst);
+    $ended = '';
+    try { $GLOBALS['actions']['template_redirect'][0](); } catch (TestRequestEnded $e) { $ended = $e->getMessage(); }
+    unset($_GET['state'], $_POST['apiKey']);
+    return $ended;
+}
+function wiz_routes($perms, $write, array $list): array {
+    $GLOBALS['sent'] = [];
+    $capture = function ($url, $args) use ($write) { $b = json_decode($args['body'] ?? 'null', true); $GLOBALS['sent'][] = ['method' => $args['method'], 'body' => $b]; if (is_array($b) && isset($b['secret'])) { $GLOBALS['reg_secrets'][] = $b['secret']; } return $write; };
+    return [['GET https://btc.test/api/v1/stores/STORE_B/webhooks', resp(200, $list)], ['POST https://btc.test/api/v1/stores/STORE_B/webhooks', $capture], ['PUT https://btc.test/api/v1/stores/STORE_B/webhooks', $capture],
+            ['GET https://btc.test/api/v1/stores', resp(200, [['id' => 'STORE_B']])], ['GET https://btc.test/api/v1/api-keys/current', resp(200, ['permissions' => $perms])]];
+}
+$old_secret = str_repeat('ab', 32);
+$GLOBALS['reg_secrets'][] = $old_secret;
+// The webhook is already there and the record matches: only force makes ensure() replace the secret.
+reset_state();
+$GLOBALS['opts']['plugR_settings'] = ['payment_provider' => 'coinsnap', 'log_level' => 'debug'];
+$GLOBALS['opts']['plugR_webhook'] = ['btcpay' => ['id' => 'WH1', 'secret' => $old_secret, 'url' => $hook_b, 'store_id' => 'STORE_B']];
+$ended = wizard($R, wiz_routes(perms('STORE_B'), resp(200, ['id' => 'WH1']), [['id' => 'WH1', 'url' => $hook_b]]));
+$st = $GLOBALS['opts']['plugR_settings'];
+t('wiz: ends with the redirect to the settings', 'redirect https://shop.example.test/wp-admin/admin.php?page=plugR-settings' === $ended);
+t('wiz: key, store and provider saved', 'btk_WIZ' === $st['btcpay_api_key'] && 'STORE_B' === $st['btcpay_store_id'] && 'btcpay' === $st['payment_provider'] && 'https://btc.test' === $st['btcpay_host']);
+t('wiz: ensure() called once (one webhook list read)', 1 === starts('GET https://btc.test/api/v1/stores/STORE_B/webhooks'));
+t('wiz: with force: the matching webhook is updated', 1 === starts('PUT https://btc.test/api/v1/stores/STORE_B/webhooks/WH1') && 0 === starts('POST '));
+t('wiz: record saved with a new secret', is_secret(rec('btcpay')['secret'] ?? null) && $old_secret !== rec('btcpay')['secret'] && 'STORE_B' === rec('btcpay')['store_id'] && Registrar::is_connected($R));
+t('wiz: no error', '' === Registrar::last_error($R));
+// No webhook yet: one is created.
+reset_state();
+$GLOBALS['opts']['plugR_settings'] = ['log_level' => 'debug'];
+wizard($R, wiz_routes(perms('STORE_B'), resp(200, ['id' => 'WH9']), []));
+t('wiz: no webhook yet, one is created', 1 === starts('POST https://btc.test/api/v1/stores/STORE_B/webhooks') && 'WH9' === (rec('btcpay')['id'] ?? null) && Registrar::is_connected($R));
+// The provider refuses the webhook: the key stays saved, the reason is kept.
+reset_state();
+$GLOBALS['opts']['plugR_settings'] = ['log_level' => 'debug'];
+$ended = wizard($R, wiz_routes(perms('STORE_B'), resp(403, ['message' => 'Forbidden']), []));
+$st = $GLOBALS['opts']['plugR_settings'];
+t('wiz refused: still redirects', 0 === strpos($ended, 'redirect '));
+t('wiz refused: key still saved', 'btk_WIZ' === $st['btcpay_api_key'] && 'STORE_B' === $st['btcpay_store_id']);
+t('wiz refused: last_error() not empty', '' !== Registrar::last_error($R) && strpos(Registrar::last_error($R), 'btk_') === false);
+t('wiz refused: no record', null === rec('btcpay') && false === Registrar::is_connected($R));
+// A key the wizard refuses saves nothing and connects nothing.
+reset_state();
+$GLOBALS['opts']['plugR_settings'] = ['log_level' => 'debug'];
+$ended = wizard($R, wiz_routes(perms('STORE_B', ['btcpay.store.cancreatenonapprovedpullpayments:STORE_B']), resp(200, ['id' => 'WH9']), []));
+t('wiz bad key: redirect, nothing saved', 0 === strpos($ended, 'redirect ') && !isset($GLOBALS['opts']['plugR_settings']['btcpay_api_key']));
+t('wiz bad key: permissions asked, no webhook request', 1 === starts('GET https://btc.test/api/v1/api-keys/current') && 0 === starts('GET https://btc.test/api/v1/stores/STORE_B/webhooks') && 0 === starts('POST ') && 0 === starts('PUT '));
+reg_clear_logs();
+$leak = false;
+foreach (array_merge($GLOBALS['reg_secrets'], ['btk_WIZ', 'btk_NEWKEY', 'btk_OLDKEY']) as $sec) { if (is_string($sec) && strlen($sec) >= 7 && strpos($GLOBALS['reg_log'], $sec) !== false) { $leak = true; } }
+t('wiz: no key or secret in the log', !$leak);
+
 echo "\n$pass passed, $fail failed (PHP " . PHP_VERSION . ")\n";
 exit($fail ? 1 : 0);

@@ -19,7 +19,15 @@ function delete_option($k) { unset($GLOBALS['opts'][$k]); return true; }
 function get_transient($k) { return $GLOBALS['trans'][$k] ?? false; }
 function set_transient($k, $v, $e = 0) { $GLOBALS['trans'][$k] = $v; return true; }
 function delete_transient($k) { unset($GLOBALS['trans'][$k]); return true; }
-function add_action(...$a) {} function add_filter(...$a) {}
+function add_action($hook = '', $cb = null, ...$a) { $GLOBALS['actions'][$hook][] = $cb; } function add_filter(...$a) {}
+// Settings errors as WordPress collects them: [setting, code, message, type].
+$GLOBALS['settings_errors'] = [];
+function add_settings_error($setting, $code, $message, $type = 'error') { $GLOBALS['settings_errors'][] = [$setting, $code, $message, $type]; }
+function admin_url($p = '') { return 'https://shop.example.test/wp-admin/' . ltrim($p, '/'); }
+// A redirect or status page ends the request; the test sees it as this exception instead of exit().
+class TestRequestEnded extends Exception {}
+function wp_redirect($loc, $status = 302) { throw new TestRequestEnded('redirect ' . $loc); }
+function status_header($code) { throw new TestRequestEnded('status ' . $code); }
 function plugin_dir_path($f) { return dirname($f) . '/'; }
 function plugin_dir_url($f) { return 'https://example.test/wp-content/plugins/coinsnap-core/'; }
 function __($s, $d = null) { return $s; }

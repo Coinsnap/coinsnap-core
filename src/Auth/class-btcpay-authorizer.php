@@ -193,36 +193,57 @@ class BTCPayAuthorizer {
 		}
 
 		// Permissions and store come from BTCPay itself, not from the posted form.
-		$data     = array();
-		$key_info = wp_remote_request(
-			rtrim( $btcpay_host, '/' ) . '/api/v1/api-keys/current',
-			array(
-				'method'  => 'GET',
-				'headers' => array( 'Authorization' => 'token ' . $btcpay_api_key ),
-				'timeout' => 20,
-			)
-		);
-		$key_body = json_decode( wp_remote_retrieve_body( $key_info ), true );
-		if ( 200 === wp_remote_retrieve_response_code( $key_info ) && is_array( $key_body['permissions'] ?? null ) ) {
-			$data['apiKey']      = $btcpay_api_key;
-			$data['permissions'] = array_values( array_filter( array_map( 'strval', $key_body['permissions'] ) ) );
-		}
-
-		$store_id = isset( $data['permissions'] ) ? self::acceptable_key_store( $data['permissions'] ) : '';
+		$permissions = self::key_permissions( $btcpay_host, $btcpay_api_key );
+		$store_id    = null !== $permissions ? self::acceptable_key_store( $permissions ) : '';
 		if ( '' !== $store_id ) {
 			self::update_settings(
 				$option_key,
 				array(
 					'btcpay_host'      => $btcpay_host,
-					'btcpay_api_key'   => $data['apiKey'],
+					'btcpay_api_key'   => $btcpay_api_key,
 					'btcpay_store_id'  => $store_id,
 					'payment_provider' => 'btcpay',
 				)
 			);
+			// Connect the webhook with a new secret. The one-time state above was handed out only to a user
+			// with manage_options (see AjaxHandlers). A failure keeps the saved key; Registrar::last_error() says why.
+			\CoinsnapCore\Webhook\Registrar::ensure( $instance, true );
 		}
 
 		wp_redirect( $settings_url ); // phpcs:ignore WordPress.Security.SafeRedirect.wp_redirect_wp_redirect
 		exit();
+	}
+
+	/**
+	 * Ask BTCPay what a key may do (GET /api/v1/api-keys/current). Used by the "Connect" wizard and for
+	 * a key typed into the settings, so both are judged by acceptable_key_store() on BTCPay's answer.
+	 *
+	 * @param string $btcpay_host BTCPay server URL.
+	 * @param string $api_key     The key to check.
+	 * @return array|null The key's permissions; [] when BTCPay answered but does not accept the key
+	 *                    (4xx); null when BTCPay could not be asked or its answer could not be read.
+	 */
+	public static function key_permissions( string $btcpay_host, string $api_key ): ?array {
+		if ( '' === trim( $btcpay_host ) || '' === $api_key ) {
+			return null;
+		}
+		$key_info = wp_remote_request(
+			rtrim( $btcpay_host, '/' ) . '/api/v1/api-keys/current',
+			array(
+				'method'  => 'GET',
+				'headers' => array( 'Authorization' => 'token ' . $api_key ),
+				'timeout' => 20,
+			)
+		);
+		if ( is_wp_error( $key_info ) ) {
+			return null;
+		}
+		$code     = (int) wp_remote_retrieve_response_code( $key_info );
+		$key_body = json_decode( (string) wp_remote_retrieve_body( $key_info ), true );
+		if ( 200 === $code && is_array( $key_body['permissions'] ?? null ) ) {
+			return array_values( array_filter( array_map( 'strval', $key_body['permissions'] ) ) );
+		}
+		return ( $code >= 400 && $code < 500 ) ? array() : null;
 	}
 
 	/**

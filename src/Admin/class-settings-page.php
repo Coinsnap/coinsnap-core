@@ -384,6 +384,48 @@ class SettingsPage {
 		$btcpay_store = $sanitized['btcpay_store_id'] ?? $old['btcpay_store_id'];
 		delete_transient( $prefix . '_conn_' . md5( $btcpay_url . $btcpay_store ) );
 
+		$sanitized = self::check_btcpay_key( $inst, $input, $sanitized );
+
+		// Keys the form did not send keep their stored values.
+		$stored = get_option( $inst->option_key(), array() );
+		if ( ! is_array( $stored ) ) {
+			$stored = array();
+		}
+		return array_merge( $stored, $sanitized );
+	}
+
+	/**
+	 * A BTCPay key typed or pasted into the form is saved only if BTCPay says it has exactly the rights a key
+	 * from the "Connect" wizard has (BTCPayAuthorizer::acceptable_key_store()), for the store in the settings;
+	 * with no store set, the key's store is taken. Otherwise the stored key stays (not for a new server) and a
+	 * settings error is added. Runs only for a non-empty key that differs from the stored one.
+	 */
+	private static function check_btcpay_key( PluginInstance $inst, array $input, array $sanitized ): array {
+		$old     = self::get_settings_for( $inst );
+		$old_key = (string) $old['btcpay_api_key'];
+		$key     = (string) ( $sanitized['btcpay_api_key'] ?? '' );
+		if ( ! array_key_exists( 'btcpay_api_key', $input ) || '' === $key || $key === $old_key ) {
+			return $sanitized;
+		}
+		$host        = (string) ( $sanitized['btcpay_host'] ?? $old['btcpay_host'] );
+		$permissions = \CoinsnapCore\Auth\BTCPayAuthorizer::key_permissions( $host, $key );
+		$store       = null !== $permissions ? \CoinsnapCore\Auth\BTCPayAuthorizer::acceptable_key_store( $permissions ) : '';
+		$wanted      = (string) ( $sanitized['btcpay_store_id'] ?? $old['btcpay_store_id'] );
+		if ( '' !== $store && ( '' === $wanted || $store === $wanted ) ) {
+			$sanitized['btcpay_store_id'] = $store;
+			return $sanitized;
+		}
+
+		$sanitized['btcpay_api_key'] = ( $host === (string) $old['btcpay_host'] ) ? $old_key : '';
+		if ( function_exists( 'add_settings_error' ) ) {
+			add_settings_error(
+				$inst->option_key(),
+				'btcpay_api_key',
+				null === $permissions
+					? __( 'BTCPay Server could not be reached to check the API key. Nothing was changed.', 'coinsnap-core' )
+					: __( 'This BTCPay API key has more rights than the plugin needs, or not the ones it needs. Create it with the "Connect" button.', 'coinsnap-core' )
+			);
+		}
 		return $sanitized;
 	}
 
