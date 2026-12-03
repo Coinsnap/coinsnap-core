@@ -21,6 +21,12 @@ class InvoiceCheck {
     /** An unpaid invoice's amount record is kept this long, whatever purge()'s $days. */
     public const UNPAID_KEEP_DAYS = 365;
 
+    /** record() keeps the index at most this long; past it, the oldest entries are dropped from the index ... */
+    public const INDEX_MAX = 5000;
+
+    /** ... until this many remain. Their records stay (not cleaned up any more, as in 1.2.0). */
+    public const INDEX_KEEP = 4000;
+
     private const INDEX_BATCH  = 1000;
     private const LEGACY_BATCH = 500;
     private const STATUS_CHUNK = 200;
@@ -59,12 +65,20 @@ class InvoiceCheck {
      * The record is [ 'amount', 'currency', 't' => time() ]; the invoice id also goes into this plugin's
      * index (not autoloaded) so purge() can find it. The record is written first: two calls at the same
      * moment may lose an index entry, which only leaves that record in place.
+     *
+     * The index is bounded even when nothing calls purge(): when it would exceed INDEX_MAX entries, the
+     * oldest (lowest time) are dropped from the index only, until INDEX_KEEP remain. Their records stay
+     * and still answer is_paid(); they are just not cleaned up any more.
      */
     public static function record( PluginInstance $instance, string $invoice_id, string $amount, string $currency ): void {
         $now = time();
         // An option, not a transient: an object cache may evict transients, and a missing record refuses the payment.
         update_option( self::record_key( $instance, $invoice_id ), array( 'amount' => $amount, 'currency' => $currency, 't' => $now ), false );
-        $index                = self::index( $instance );
+        $index = self::index( $instance );
+        if ( ! isset( $index[ $invoice_id ] ) && count( $index ) >= self::INDEX_MAX ) {
+            asort( $index, SORT_NUMERIC );
+            $index = array_slice( $index, -self::INDEX_KEEP, null, true ); // Keys (also numeric ids) kept.
+        }
         $index[ $invoice_id ] = $now;
         update_option( self::index_key( $instance ), $index, false );
     }

@@ -254,6 +254,43 @@ t('cu delete_all: cursor option removed', false === get_option(ckey($A)) && 'don
 t('cu delete_all: other options untouched', isset($GLOBALS['opts']['coinsnap_core_records_since']));
 t('cu delete_all: again removes nothing', 0 === InvoiceCheck::delete_all($A));
 
+// ---------- InvoiceCheck: the index stays bounded without purge() ----------
+// record() keeps the index at most 5000 entries: past that, the oldest (lowest time) are dropped from the
+// index only, down to 4000; their records stay (they are then not cleaned up, as in 1.2.0).
+reset_state();
+$X = new PluginInstance(['option_key' => 'plugX', 'table_suffix' => 'plugX_none']);
+$ix = []; $base = time() - 100000;
+$order = range(1, 5000); mt_srand(7); shuffle($order); // index order is not time order
+foreach ($order as $n) { $id = 'X' . $n; $ix[$id] = $base + $n; $GLOBALS['opts'][rkey($X, $id)] = ['amount' => '10.00000000', 'currency' => 'EUR', 't' => $base + $n]; }
+$GLOBALS['opts'][ikey($X)] = $ix;
+InvoiceCheck::record($X, 'X5001', '10.00000000', 'EUR');
+$ix = get_option(ikey($X));
+$kept = 0; for ($n = 1001; $n <= 5000; $n++) { $kept += isset($ix['X' . $n]) ? 1 : 0; }
+$gone = 0; $recs = 0; for ($n = 1; $n <= 1000; $n++) { $gone += isset($ix['X' . $n]) ? 0 : 1; $recs += is_array(get_option(rkey($X, 'X' . $n))) ? 1 : 0; }
+t('ix cap: 5000 entries + 1 -> 4001', 4001 === count($ix));
+t('ix cap: the newest is present', isset($ix['X5001']) && is_array(get_option(rkey($X, 'X5001'))));
+t('ix cap: the 4000 next-newest are kept', 4000 === $kept);
+t('ix cap: the oldest 1000 are gone from the index', 1000 === $gone);
+t('ix cap: their records all still exist', 1000 === $recs);
+t('ix cap: is_paid still answers for a dropped one', InvoiceCheck::is_paid($X, 'X1', ['status' => 'Settled', 'currency' => 'EUR', 'fiatAmount' => 10, 'additionalStatus' => 'None'], false) && !InvoiceCheck::is_paid($X, 'X1', ['status' => 'Settled', 'currency' => 'EUR', 'fiatAmount' => 9, 'additionalStatus' => 'None'], false));
+t('ix cap: limits are class constants', defined(InvoiceCheck::class . '::INDEX_MAX') && defined(InvoiceCheck::class . '::INDEX_KEEP') && 5000 === constant(InvoiceCheck::class . '::INDEX_MAX') && 4000 === constant(InvoiceCheck::class . '::INDEX_KEEP'));
+// Up to the limit nothing is dropped.
+reset_state();
+$ix = []; for ($n = 1; $n <= 4999; $n++) { $ix['Y' . $n] = $base + $n; }
+$GLOBALS['opts'][ikey($X)] = $ix;
+InvoiceCheck::record($X, 'Y5000', '10.00000000', 'EUR');
+t('ix cap: 4999 + 1 -> 5000, nothing dropped', 5000 === count(get_option(ikey($X))) && isset(get_option(ikey($X))['Y1']));
+InvoiceCheck::record($X, 'Y1', '10.00000000', 'EUR');
+t('ix cap: an id recorded again at 5000 drops nothing', 5000 === count(get_option(ikey($X))) && isset(get_option(ikey($X))['Y2']));
+// Numeric invoice ids keep their keys when entries are dropped.
+reset_state();
+$ix = []; for ($n = 1; $n <= 5000; $n++) { $ix[(string) (100000 + $n)] = $base + $n; }
+$GLOBALS['opts'][ikey($X)] = $ix;
+InvoiceCheck::record($X, '999999', '10.00000000', 'EUR');
+$ix = get_option(ikey($X));
+t('ix cap: numeric ids keep their keys', 4001 === count($ix) && isset($ix[105000], $ix[101001], $ix[999999]) && !isset($ix[101000]));
+reset_state();
+
 // ---------- InvoiceCheck: clean-up stays bounded ----------
 // Every query purge() sends to a payment table is bounded by a LIMIT or an IN list of at most 200 ids.
 function table_queries(string $tbl): array { return array_values(array_filter($GLOBALS['wpdb']->log, function ($q) use ($tbl) { return strpos($q, "FROM $tbl") !== false; })); }
