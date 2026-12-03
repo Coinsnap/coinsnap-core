@@ -21,9 +21,9 @@ if ( ! defined( 'ABSPATH' ) ) {
 /**
  * Registers the webhook of one consuming plugin for the provider chosen in its settings.
  *
- * Registering replaces the webhook secret. Call ensure() only on a request by a user with the
- * manage_options capability (after checking the nonce), or from cron/CLI code that decided so itself:
- * this class does not check the capability.
+ * Creating a webhook (and deleting an old one of this plugin) replaces the webhook secret. Call ensure()
+ * only on a request by a user with the manage_options capability (after checking the nonce), or from
+ * cron/CLI code that decided so itself: this class does not check the capability.
  *
  * The record is kept in the option $instance->webhook_key() (not autoloaded):
  *     [ 'coinsnap' | 'btcpay' => [ 'id' => string, 'secret' => string, 'url' => string, 'store_id' => string ] ]
@@ -44,14 +44,20 @@ class Registrar {
 	/**
 	 * Make sure the provider has this plugin's webhook with a secret the site knows.
 	 *
-	 * Reads the provider's webhook list. When a webhook for url() is there and the saved record names it
-	 * (same id, same store, a secret), nothing changes unless $force. A record without store_id (written
-	 * before store_id existed) that names it also matches: the store, and the url if empty, are added to
-	 * the record without any API write, and the secret is kept. Otherwise that webhook is updated
-	 * (PUT), or one is created (POST), with a new secret, and the record is saved. When no webhook has
-	 * url() but the record's own webhook is listed under an older URL of this plugin's route (permalinks
-	 * or ngrok_url changed), that webhook is moved to url() with a PUT instead of creating a second one.
-	 * A list that can't be read never leads to a create or update. Nothing is ever deleted.
+	 * Reads the provider's webhook list. "Ours" is a listed webhook whose URL is exactly url(); the
+	 * "record's" webhook is the listed one with the saved record's id, under url() or another URL of this
+	 * plugin's own route. A usable record has a secret and names this store (or, written before store_id
+	 * existed, no store).
+	 *  - Usable record, its webhook under url(), not forced: no API call (an old record is tied to the store).
+	 *  - Usable record, its webhook under an older URL of our route (permalinks, site URL or ngrok_url
+	 *    changed), not forced: any other webhook under url() is deleted, then the record's webhook is moved
+	 *    to url() with a PUT of the URL and the events only; the saved secret is kept.
+	 *  - Otherwise (also when $force): every webhook under url() and the record's own webhook under our
+	 *    route are deleted (the record's last), then one is created (POST) with a new secret.
+	 * A secret is never sent in a PUT. Nothing else is ever deleted: never another plugin's webhook. A
+	 * DELETE answered 2xx or 404 counts as done; any other answer stops the run before the create, with the
+	 * record left as it is. When a DELETE was done and the create then fails, the record for this provider
+	 * is removed (its webhook is gone). A list that can't be read never leads to any write.
 	 *
 	 * @param PluginInstance $instance Plugin config.
 	 * @param bool           $force    Replace the secret even when everything matches.
@@ -94,23 +100,34 @@ class Registrar {
 		$answer = self::api( $cfg, 'GET', '' );
 		$list   = self::list_from( $cfg['provider'], $answer );
 		if ( null === $list ) {
-			// An API error is never "no webhook": create nothing, keep the record.
+			// An API error is never "no webhook": write nothing, keep the record.
 			self::log( $instance, 'error', 'webhook list failed', $answer, self::message( $answer['body'], self::known_secrets( $cfg, $record ) ) );
 			return self::fail( $instance, self::API_UNAVAILABLE, $answer['code'] );
 		}
 
-		$existing = self::find( $list, $url, $record );
-		if ( '' !== $existing && ! $force && self::record_matches( $record, $existing, $cfg['store_id'] ) ) {
-			if ( ! isset( $record['store_id'] ) || '' === $record['store_id'] ) {
-				self::bind_old_record( $instance, $cfg, $url, $record );
+		$route   = '/' . $instance->rest_namespace() . '/webhook/' . $cfg['provider'];
+		$own_id  = ( isset( $record['id'] ) && is_string( $record['id'] ) ) ? $record['id'] : '';
+		$own_url = self::own_listed_url( $list, $own_id, $url, $route );
+		$ours    = self::ids_under( $list, $url, $own_id );
+
+		if ( ! $force && null !== $own_url && self::usable( $record, $cfg['store_id'] ) ) {
+			if ( $own_url === $url ) {
+				if ( ! isset( $record['store_id'] ) || '' === $record['store_id'] ) {
+					self::bind_old_record( $instance, $cfg, $url, $record );
+				}
+				return self::succeeded( $instance, false );
 			}
-			delete_transient( self::error_key( $instance ) );
-			return array( 'ok' => true, 'changed' => false, 'reason' => '', 'status' => 0 );
+			// Our URL changed: clear url() for it, then move it there; its secret stays.
+			$stop = self::delete_webhooks( $instance, $cfg, $record, $ours );
+			return $stop ?? self::move( $instance, $cfg, $url, $record );
 		}
-		if ( '' === $existing ) {
-			$existing = self::moved_webhook( $list, $record, $cfg['store_id'], '/' . $instance->rest_namespace() . '/webhook/' . $cfg['provider'] );
+
+		// Our webhooks are replaced: the record's own one last, so a failure before it leaves the record valid.
+		if ( null !== $own_url ) {
+			$ours[] = $own_id;
 		}
-		return self::register( $instance, $cfg, $url, $existing, $record );
+		$stop = self::delete_webhooks( $instance, $cfg, $record, $ours );
+		return $stop ?? self::create( $instance, $cfg, $url, $record, array() !== $ours );
 	}
 
 	/**
@@ -196,23 +213,64 @@ class Registrar {
 	}
 
 	/**
-	 * Create (POST) or update (PUT) the webhook with a new secret, and save the record.
+	 * Delete these webhooks of ours, in order. A 2xx or 404 answer counts as done. Any other answer or a
+	 * network error stops: the failure result is returned (record left as it is); null when all are done.
+	 *
+	 * @param string[] $ids Only ids under url() or the record's own id under our route (see ensure_webhook()).
 	 */
-	private static function register( PluginInstance $instance, array $cfg, string $url, string $existing, array $record ): array {
+	private static function delete_webhooks( PluginInstance $instance, array $cfg, array $record, array $ids ): ?array {
+		foreach ( $ids as $id ) {
+			$answer = self::api( $cfg, 'DELETE', '/' . rawurlencode( $id ) );
+			if ( 404 === $answer['code'] || ( $answer['code'] >= 200 && $answer['code'] < 300 ) ) {
+				self::log( $instance, 'info', 'webhook deleted', $answer );
+				continue;
+			}
+			$reason = self::reason( $answer, self::known_secrets( $cfg, $record ) );
+			self::log( $instance, 'error', 'webhook delete failed', $answer, $reason );
+			return self::fail( $instance, $reason, $answer['code'] );
+		}
+		return null;
+	}
+
+	/**
+	 * Move the record's own webhook to $url with a PUT of the URL and the events only. The provider keeps
+	 * the secret it signs with, so the saved secret is kept; a refusal leaves the record as it is.
+	 */
+	private static function move( PluginInstance $instance, array $cfg, string $url, array $record ): array {
+		$answer = self::api( $cfg, 'PUT', '/' . rawurlencode( (string) $record['id'] ), self::webhook_body( $instance, $cfg['provider'], $url ) );
+		if ( $answer['code'] < 200 || $answer['code'] >= 300 ) {
+			$reason = self::reason( $answer, self::known_secrets( $cfg, $record ) );
+			self::log( $instance, 'error', 'webhook update failed', $answer, $reason );
+			return self::fail( $instance, $reason, $answer['code'] );
+		}
+		$record['url'] = $url;
+		if ( ! isset( $record['store_id'] ) || '' === $record['store_id'] ) {
+			$record['store_id'] = $cfg['store_id'];
+		}
+		self::save_record( $instance, $cfg['provider'], $record );
+		self::log( $instance, 'info', 'webhook updated', $answer );
+		return self::succeeded( $instance, true );
+	}
+
+	/**
+	 * Create (POST) the webhook with a new secret, and save the record. When the create fails after
+	 * $deleted (a webhook of ours was deleted first), the record for this provider is removed.
+	 */
+	private static function create( PluginInstance $instance, array $cfg, string $url, array $record, bool $deleted ): array {
 		$secret = bin2hex( random_bytes( 32 ) );
-		$body   = self::webhook_body( $instance, $cfg['provider'], $url, $secret );
-		$answer = ( '' !== $existing )
-			? self::api( $cfg, 'PUT', '/' . rawurlencode( $existing ), $body )
-			: self::api( $cfg, 'POST', '', $body );
+		$answer = self::api( $cfg, 'POST', '', self::webhook_body( $instance, $cfg['provider'], $url, $secret ) );
 
 		$reply = json_decode( $answer['body'], true );
-		$id    = $existing;
-		if ( '' === $id && is_array( $reply ) && isset( $reply['id'] ) && ( is_string( $reply['id'] ) || is_int( $reply['id'] ) ) ) {
+		$id    = '';
+		if ( is_array( $reply ) && isset( $reply['id'] ) && ( is_string( $reply['id'] ) || is_int( $reply['id'] ) ) ) {
 			$id = (string) $reply['id'];
 		}
 		if ( $answer['code'] < 200 || $answer['code'] >= 300 || '' === $id ) {
 			$reason = self::reason( $answer, array_merge( array( $secret ), self::known_secrets( $cfg, $record ) ) );
-			self::log( $instance, 'error', ( '' !== $existing ? 'webhook update failed' : 'webhook create failed' ), $answer, $reason );
+			self::log( $instance, 'error', 'webhook create failed', $answer, $reason );
+			if ( $deleted ) {
+				self::remove_record( $instance, $cfg['provider'] );
+			}
 			return self::fail( $instance, $reason, $answer['code'] );
 		}
 
@@ -230,9 +288,14 @@ class Registrar {
 				'store_id' => $cfg['store_id'],
 			)
 		);
+		self::log( $instance, 'info', 'webhook created', $answer );
+		return self::succeeded( $instance, true );
+	}
+
+	/** A successful run: the last error is cleared. */
+	private static function succeeded( PluginInstance $instance, bool $changed ): array {
 		delete_transient( self::error_key( $instance ) );
-		self::log( $instance, 'info', ( '' !== $existing ? 'webhook updated' : 'webhook created' ), $answer );
-		return array( 'ok' => true, 'changed' => true, 'reason' => '', 'status' => 0 );
+		return array( 'ok' => true, 'changed' => $changed, 'reason' => '', 'status' => 0 );
 	}
 
 	/**
@@ -314,41 +377,36 @@ class Registrar {
 	}
 
 	/**
-	 * Id of the webhook with exactly our URL ('' if none); the record's own webhook when there are several.
+	 * Ids of the listed webhooks with exactly $url, in list order, without $except (the record's own id).
 	 */
-	private static function find( array $list, string $url, array $record ): string {
-		$found = '';
+	private static function ids_under( array $list, string $url, string $except ): array {
+		$ids = array();
 		foreach ( $list as $webhook ) {
-			if ( $webhook['url'] !== $url || '' === $webhook['id'] ) {
-				continue;
-			}
-			if ( isset( $record['id'] ) && $record['id'] === $webhook['id'] ) {
-				return $webhook['id'];
-			}
-			if ( '' === $found ) {
-				$found = $webhook['id'];
+			if ( $webhook['url'] === $url && '' !== $webhook['id'] && $webhook['id'] !== $except && ! in_array( $webhook['id'], $ids, true ) ) {
+				$ids[] = $webhook['id'];
 			}
 		}
-		return $found;
+		return $ids;
 	}
 
 	/**
-	 * The record's own webhook when it is listed under another URL of this plugin's route (the site's URL
-	 * changed), for this store or for no store; '' otherwise. Another plugin's webhook is never taken.
+	 * The listed URL of the record's own webhook when it is $url or another URL of this plugin's route
+	 * ($route at its end, e.g. after a site URL or permalink change); null otherwise. A webhook with the
+	 * record's id under any other URL is not ours and is never touched.
 	 */
-	private static function moved_webhook( array $list, array $record, string $store_id, string $route ): string {
-		$id    = ( isset( $record['id'] ) && is_string( $record['id'] ) ) ? $record['id'] : '';
-		$bound = $record['store_id'] ?? '';
-		if ( '' === $id || ( '' !== $bound && $bound !== $store_id ) ) {
-			return '';
+	private static function own_listed_url( array $list, string $id, string $url, string $route ): ?string {
+		if ( '' === $id ) {
+			return null;
 		}
 		foreach ( $list as $webhook ) {
-			$listed = rtrim( $webhook['url'], '/' );
-			if ( $webhook['id'] === $id && substr( $listed, -strlen( $route ) ) === $route ) {
-				return $id;
+			if ( $webhook['id'] !== $id ) {
+				continue;
+			}
+			if ( $webhook['url'] === $url || substr( rtrim( $webhook['url'], '/' ), -strlen( $route ) ) === $route ) {
+				return $webhook['url'];
 			}
 		}
-		return '';
+		return null;
 	}
 
 	private static function record( PluginInstance $instance, string $provider ): array {
@@ -357,13 +415,11 @@ class Registrar {
 	}
 
 	/**
-	 * The record names this webhook and holds a secret, and is for this store or, written before
-	 * store_id existed, for no store.
+	 * The record holds a secret and is for this store or, written before store_id existed, for no store.
 	 */
-	private static function record_matches( array $record, string $id, string $store_id ): bool {
+	private static function usable( array $record, string $store_id ): bool {
 		$bound = $record['store_id'] ?? '';
-		return isset( $record['id'], $record['secret'] )
-			&& $record['id'] === $id
+		return isset( $record['secret'] )
 			&& ( '' === $bound || $bound === $store_id )
 			&& is_string( $record['secret'] ) && '' !== $record['secret'];
 	}
@@ -380,6 +436,20 @@ class Registrar {
 		self::save_record( $instance, $cfg['provider'], $record );
 	}
 
+	/** Remove this provider's record (its webhook no longer exists); the other provider's stays. */
+	private static function remove_record( PluginInstance $instance, string $provider ): void {
+		$all = get_option( $instance->webhook_key(), array() );
+		if ( ! is_array( $all ) || ! isset( $all[ $provider ] ) ) {
+			return;
+		}
+		unset( $all[ $provider ] );
+		if ( array() === $all ) {
+			delete_option( $instance->webhook_key() );
+			return;
+		}
+		update_option( $instance->webhook_key(), $all, false );
+	}
+
 	private static function save_record( PluginInstance $instance, string $provider, array $record ): void {
 		$all = get_option( $instance->webhook_key(), array() );
 		if ( ! is_array( $all ) ) {
@@ -391,12 +461,13 @@ class Registrar {
 
 	/**
 	 * Create/update body. Events come from the plugin config in Coinsnap's names; BTCPay gets
-	 * "InvoiceCreated" for "New" and "Invoice<Name>" for the others.
+	 * "InvoiceCreated" for "New" and "Invoice<Name>" for the others. The secret only for a create (POST):
+	 * an update (PUT) never carries one.
 	 */
-	private static function webhook_body( PluginInstance $instance, string $provider, string $url, string $secret ): array {
+	private static function webhook_body( PluginInstance $instance, string $provider, string $url, ?string $secret = null ): array {
 		$events = array_values( array_filter( (array) $instance->get( 'webhook_events', array() ), 'is_string' ) );
 		if ( 'btcpay' === $provider ) {
-			return array(
+			$body = array(
 				'url'                 => $url,
 				'enabled'             => true,
 				'automaticRedelivery' => true,
@@ -409,14 +480,17 @@ class Registrar {
 						$events
 					),
 				),
-				'secret'              => $secret,
+			);
+		} else {
+			$body = array(
+				'url'    => $url,
+				'events' => $events,
 			);
 		}
-		return array(
-			'url'    => $url,
-			'events' => $events,
-			'secret' => $secret,
-		);
+		if ( null !== $secret ) {
+			$body['secret'] = $secret;
+		}
+		return $body;
 	}
 
 	/** The API key and the saved secret: a reply that contains either is never shown or logged. */
