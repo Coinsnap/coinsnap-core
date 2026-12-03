@@ -207,8 +207,11 @@ class BTCPayAuthorizer {
 			);
 			// Connect the webhook, not forced: a webhook of ours that the saved record already names is left
 			// alone (core serves every plugin on the site, also those that never adopted the Registrar).
+			// The credentials BTCPay just confirmed are tried at once: an earlier back-off is cleared, as
+			// SettingsPage::sanitize_for() does for new credentials (it does not run on this request).
 			// The one-time state above was handed out only to a user with manage_options (see AjaxHandlers).
 			// A failure keeps the saved key; Registrar::last_error() says why.
+			delete_transient( \CoinsnapCore\Webhook\Registrar::backoff_key( $instance ) );
 			\CoinsnapCore\Webhook\Registrar::ensure( $instance );
 		}
 

@@ -1674,6 +1674,18 @@ $GLOBALS['opts']['plugR_settings'] = ['log_level' => 'debug'];
 wizard($R, wiz_routes(perms('STORE_B'), resp(200, ['id' => 'WH9']), []));
 t('wiz: no webhook yet, one is created', 1 === starts('POST https://btc.test/api/v1/stores/STORE_B/webhooks') && 'WH9' === (rec('btcpay')['id'] ?? null) && Registrar::is_connected($R));
 t('wiz: no webhook yet: exactly one POST, no PUT, no DELETE', 1 === starts('POST ') && 0 === starts('PUT ') && 0 === starts('DELETE '));
+// The wizard saves credentials BTCPay just confirmed: a back-off from an earlier refusal does not block it.
+reset_state();
+$GLOBALS['opts']['plugR_settings'] = ['log_level' => 'debug'];
+$GLOBALS['trans']['plugR_webhook_backoff'] = ['reason' => 'Forbidden', 'status' => 403];
+wizard($R, wiz_routes(perms('STORE_B'), resp(200, ['id' => 'WH8']), []));
+t('wiz: new credentials clear the back-off, the webhook is created', 1 === starts('GET https://btc.test/api/v1/stores/STORE_B/webhooks') && 1 === starts('POST ') && 'WH8' === (rec('btcpay')['id'] ?? null) && !isset($GLOBALS['trans']['plugR_webhook_backoff']));
+// A key the wizard refuses leaves the back-off as it is.
+reset_state();
+$GLOBALS['opts']['plugR_settings'] = ['log_level' => 'debug'];
+$GLOBALS['trans']['plugR_webhook_backoff'] = ['reason' => 'Forbidden', 'status' => 403];
+wizard($R, wiz_routes(perms('STORE_B', ['btcpay.store.cancreatenonapprovedpullpayments:STORE_B']), resp(200, ['id' => 'WH8']), []));
+t('wiz bad key: back-off kept', ['reason' => 'Forbidden', 'status' => 403] === ($GLOBALS['trans']['plugR_webhook_backoff'] ?? null) && 0 === starts('POST '));
 // The provider refuses the webhook: the key stays saved, the reason is kept.
 reset_state();
 $GLOBALS['opts']['plugR_settings'] = ['log_level' => 'debug'];
