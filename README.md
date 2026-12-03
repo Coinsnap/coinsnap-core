@@ -32,7 +32,7 @@ If you've ever shipped a WordPress plugin that talks to a payment processor, you
 
 Before Coinsnap Core, each of our plugins (Donation, Invoice Form, Paywall, Crowdfunding, Voting) re-implemented the same ~500 lines of payment glue. The result: five subtly different API clients, five BTCPay auth flows, five webhook verifiers, five settings pages that "almost" looked the same.
 
-Coinsnap Core replaces all of that with **one shared library** that each plugin installs with Composer into its own `vendor/coinsnap/coinsnap-core/` directory. When several Coinsnap plugins are active, each bundled copy registers itself and only one copy runs: the newest, whatever the plugin load order (see `coinsnap_core_active()`).
+Coinsnap Core replaces all of that with **one shared library** that each plugin installs with Composer into its own `vendor/coinsnap/coinsnap-core/` directory. When several Coinsnap plugins are active, each bundled copy registers itself and only one copy runs: the newest one that the site's PHP version can run, whatever the plugin load order (see `coinsnap_core_active()`).
 
 The library is **not** a singleton. Every consuming plugin creates its own `PluginInstance` with plugin-specific settings (option key, DB table, REST namespace, referral code, etc.) and passes that instance into the core classes. One library, many plugins, zero collisions.
 
@@ -89,13 +89,16 @@ composer update coinsnap/coinsnap-core
 
 ### Using core from a plugin
 
-Several active plugins may each bundle a copy of the core. Every copy registers itself when its `coinsnap-core.php` is included; the copy that runs is chosen the first time a `CoinsnapCore\` class is used (or `coinsnap_core_active()` is called), and it is the newest copy registered by then. Copies registered afterwards are ignored for that request, and administrators see a notice naming the plugin that carries the older copy.
+Several active plugins may each bundle a copy of the core. Every copy registers itself, with its minimum PHP version, when its `coinsnap-core.php` is included. The copy that runs is chosen the first time a `CoinsnapCore\` class is used or one of `coinsnap_core_active()`, `coinsnap_core_usable()` and `coinsnap_core_outdated()` is called: it is the newest copy registered by then whose minimum PHP version the site meets. A copy that needs a newer PHP is passed over; only if no registered copy can run on the site's PHP is the newest one chosen, and then no class loads and administrators see a PHP version notice. Copies registered after the choice are ignored for that request, and administrators see a notice naming the plugin folder that carries the older copy.
 
-So include `coinsnap-core.php` when your main plugin file loads, but use the first `CoinsnapCore\` class on `plugins_loaded` or later (as in the examples below), never while your main plugin file is being included. Then every active plugin has registered its copy before the choice is made.
+So include `coinsnap-core.php` when your main plugin file loads, but call `coinsnap_core_active()`, `coinsnap_core_usable()`, `coinsnap_core_outdated()` and any `CoinsnapCore\` class only on `plugins_loaded` or later (as in the examples below), never right after the `require`. All of them freeze the choice. Called on `plugins_loaded` or later, every active plugin has registered its copy before the choice is made.
 
-- `coinsnap_core_active()` returns the running copy: `version`, `dir`, `url`, `legacy` (an old copy, 1.1.1 or older, was loaded and used first).
+- `coinsnap_core_active()` returns the running copy: `version`, `dir`, `url`, `legacy` (an older copy's classes were already loaded when this copy was included; that copy keeps running for the request). If such classes were loaded without an old copy's constants, `version` is `'0.0.0'` and `dir` and `url` are empty.
 - `coinsnap_core_usable()` returns `false` when the running copy is older than 1.1.0 and cannot take payments safely; don't create invoices then.
+- `coinsnap_core_outdated()` returns an empty array when the newest registered copy runs. Otherwise it returns `running` and `newest` (versions), `running_dir` (the running copy's own directory) and `plugin` (the folder directly under the plugins directory that holds the running copy, or the path as `plugin_basename()` returns it for a copy outside the plugins directory). The administrator notice is shown only when updating that plugin helps, that is when a newer copy registered on the site can run on its PHP.
 - The constants `COINSNAP_CORE_VERSION`, `COINSNAP_CORE_PLUGIN_FILE`, `COINSNAP_CORE_PLUGIN_DIR`, `COINSNAP_CORE_PLUGIN_URL` and `COINSNAP_CORE_PHP_VERSION` are deprecated: they describe the first copy included, not necessarily the one running.
+
+**Activation and uninstall code.** WordPress runs an activation hook (and `uninstall.php` or an uninstall hook) after the other active plugins have loaded, so the choice has usually been made already: activating your plugin with a newer core next to an active plugin with an older one runs your activation code on that older copy, or on a legacy copy. Activation and uninstall code must therefore check `coinsnap_core_usable()` and must not rely on core API newer than what the site may be running. If it needs newer API, record that the work is pending (an option) and do it on the next normal request, on `plugins_loaded` or later, as the Full Integration Example below does. Register the activation hook at the top level of your main plugin file: registered inside `plugins_loaded`, it never fires on activation.
 
 ---
 
@@ -222,7 +225,7 @@ define( 'MBC_PLUGIN_FILE', __FILE__ );
 define( 'MBC_PLUGIN_DIR',  plugin_dir_path( __FILE__ ) );
 define( 'MBC_PLUGIN_URL',  plugin_dir_url( __FILE__ ) );
 
-// 1. Register the bundled core (the newest copy on the site runs; use its classes from plugins_loaded on).
+// 1. Register the bundled core (the newest copy on the site runs; use its classes and functions from plugins_loaded on).
 require_once MBC_PLUGIN_DIR . 'vendor/coinsnap/coinsnap-core/coinsnap-core.php';
 
 use CoinsnapCore\PluginInstance;
@@ -240,9 +243,9 @@ class My_Bitcoin_Checkout {
     public PluginInstance $core;
     public Logger $logger;
 
-    public function boot(): void {
-        // 2. Create the plugin instance — plugin-specific config lives here.
-        $this->core = new PluginInstance( array(
+    // 2. The plugin instance — plugin-specific config lives here.
+    public static function make_core(): PluginInstance {
+        return new PluginInstance( array(
             'plugin_name'              => 'My Bitcoin Checkout',
             'option_key'               => 'mbc_settings',
             'webhook_key'              => 'mbc_webhook',
@@ -264,12 +267,19 @@ class My_Bitcoin_Checkout {
                 array( 'url' => 'https://example.com/support', 'label' => 'Support' ),
             ),
         ) );
+    }
+
+    public function boot(): void {
+        $this->core = self::make_core();
 
         $settings = SettingsPage::get_settings_for( $this->core );
         $this->logger = new Logger( 'mbc-logs', 'mbc.log', $settings['log_level'] ?? 'error' );
 
-        // 3. Register activation hook — creates the payments table.
-        register_activation_hook( MBC_PLUGIN_FILE, array( $this, 'activate' ) );
+        // 3. Finish an activation that could not run on the core copy running then (see the activation hook below).
+        if ( get_option( 'mbc_activation_pending' ) && coinsnap_core_usable() ) {
+            PaymentTable::activate( $this->core );
+            delete_option( 'mbc_activation_pending' );
+        }
 
         // 4. Register BTCPay OAuth callback (handles the redirect from BTCPay).
         BTCPayAuthorizer::register_callback( $this->core );
@@ -296,10 +306,6 @@ class My_Bitcoin_Checkout {
 
         // 8. Your plugin's own shortcodes, CPTs, forms, etc.
         add_shortcode( 'mbc_checkout', array( $this, 'render_checkout' ) );
-    }
-
-    public function activate(): void {
-        PaymentTable::activate( $this->core );
     }
 
     public function register_admin_menu(): void {
@@ -364,6 +370,17 @@ class My_Bitcoin_Checkout {
 
 add_action( 'plugins_loaded', function () {
     ( new My_Bitcoin_Checkout() )->boot();
+} );
+
+// Activation hook — at the top level, because inside plugins_loaded it never fires on activation.
+// It runs after the other active plugins have loaded, possibly on an older core copy than yours:
+// check coinsnap_core_usable() and use only core API that old copies have; otherwise defer to boot().
+register_activation_hook( __FILE__, function () {
+    if ( coinsnap_core_usable() ) {
+        PaymentTable::activate( My_Bitcoin_Checkout::make_core() ); // creates the payments table
+    } else {
+        update_option( 'mbc_activation_pending', 1 );
+    }
 } );
 ```
 
@@ -484,7 +501,7 @@ CREATE TABLE {prefix}{table_suffix} (
 5. `WebhookHelper::parse_webhook( 'coinsnap', $data, $instance )` returns `{ invoice_id, paid, retry, type, metadata }`. `paid` comes from the payment server's API (settled, created by this plugin, matching the amount it asked for); without `$instance` it is always `false`. `metadata` is the raw request body and must not be trusted.
 6. If `retry` is true, reply 503 so the webhook is sent again. Otherwise, if `paid`, call `PaymentTable::mark_paid_once( $instance, $invoice_id )` and fulfil only when it returns `true`; reply 200.
 
-Webhook **registration** is up to the consuming plugin, from an admin action (capability and nonce checked first) or admin page load, never from a visitor's request: call the provider's `check_webhook()` / `register_webhook()`. `check_webhook()` returns `true` when the API can't be reached, so a network error never replaces a working webhook and its secret. Store the returned webhook id and secret under the instance's `webhook_key` option. Use a `webhook_key` unique to your plugin; another Coinsnap plugin using the same option name would overwrite your secret.
+Webhook **registration** is up to the consuming plugin, from an admin action (capability and nonce checked first) or admin page load, never from a visitor's request: call the provider's `check_webhook()` / `register_webhook()`. `check_webhook()` returns `false` (register a new webhook) only when no webhook is stored, the connection settings are incomplete, Coinsnap answers `400` with the message `No webhooks found.`, or the server returns a readable list of webhooks (a JSON array) without the stored one. Every other answer returns `true` and keeps the stored webhook and its secret: a network error, 5xx, 401, 403, 429, any other 4xx, and a 2xx answer that is not a readable list (for example `{}` or a JSON object). So a server that could not be asked never makes a plugin replace a working webhook and its secret (guide rule 6.15). Store the returned webhook id and secret under the instance's `webhook_key` option. Use a `webhook_key` unique to your plugin; another Coinsnap plugin using the same option name would overwrite your secret.
 
 ---
 
@@ -512,7 +529,7 @@ The callback accepts the key only with the one-time `state` issued by `handle_bt
 Yes. The classes are loosely coupled. You can use only `HttpClient` and `ExchangeRates` without ever touching `SettingsPage` or `TransactionsPage`. Start small, adopt more as you need it.
 
 **What happens if two plugins bundle different versions of coinsnap-core?**
-The newest one runs, whatever the plugin load order, provided no plugin uses a `CoinsnapCore\` class before `plugins_loaded` (see [Using core from a plugin](#using-core-from-a-plugin)). If an older copy runs anyway, for example a plugin with core 1.1.1 or older was loaded and used first, administrators see a notice naming that plugin, and `coinsnap_core_usable()` tells your plugin whether the running copy can take payments. Keep your bundled version up to date with `composer update coinsnap/coinsnap-core`.
+The newest copy that the site's PHP version can run is used, whatever the plugin load order, provided no plugin uses a `CoinsnapCore\` class or calls `coinsnap_core_active()`, `coinsnap_core_usable()` or `coinsnap_core_outdated()` before `plugins_loaded` (see [Using core from a plugin](#using-core-from-a-plugin)). If an older copy runs anyway, for example a plugin with core 1.1.1 or older loaded its classes first, administrators see a notice naming that plugin's folder, and `coinsnap_core_usable()` tells your plugin whether the running copy can take payments. Keep your bundled version up to date with `composer update coinsnap/coinsnap-core`.
 
 **Does this work with WooCommerce?**
 Coinsnap publishes a separate WooCommerce gateway plugin — don't use `coinsnap-core` for that. Use `coinsnap-core` when you're building *non-WooCommerce* payment experiences (paywalls, donations, custom checkouts).
@@ -534,7 +551,7 @@ Issues and pull requests are welcome. Please:
 
 - Follow WordPress coding standards.
 - Add/update PHPDoc for public methods.
-- Don't break the double-load guard — core must remain safe to bundle in many plugins.
+- Keep the registration contract stable: `$GLOBALS['coinsnap_core_copies']`, `$GLOBALS['coinsnap_core_php_min']` and the meaning of `coinsnap_core_active()`, `coinsnap_core_usable()` and `coinsnap_core_outdated()`. The first copy of 1.2.0 or later included on a site defines these functions for every later copy, so core must remain safe to bundle in many plugins.
 - Don't introduce a singleton. `PluginInstance` is the only "identity" the core has.
 
 ---
