@@ -17,13 +17,15 @@ if ( ! defined( 'ABSPATH' ) ) {
 }
 
 /*
- * Several plugins may each bundle a copy of this library. Every copy registers itself here;
- * the newest registered copy is the one whose classes are loaded (see coinsnap_core_active()).
+ * Several plugins may each bundle a copy of this library. Every copy registers itself here,
+ * with the minimum PHP version it needs; the newest registered copy is the one whose classes
+ * are loaded (see coinsnap_core_active()).
  */
-( static function ( string $version, string $file ): void {
+( static function ( string $version, string $file, string $php_min ): void {
 	$dir = dirname( $file );
 	if ( ! isset( $GLOBALS['coinsnap_core_copies'][ $version ] ) ) {
 		$GLOBALS['coinsnap_core_copies'][ $version ] = $dir;
+		$GLOBALS['coinsnap_core_php_min'][ $version ] = $php_min;
 	}
 
 	/*
@@ -37,9 +39,9 @@ if ( ! defined( 'ABSPATH' ) ) {
 		define( 'COINSNAP_CORE_PLUGIN_URL', plugin_dir_url( $file ) );
 	}
 	if ( ! defined( 'COINSNAP_CORE_PHP_VERSION' ) ) {
-		define( 'COINSNAP_CORE_PHP_VERSION', '7.4' );
+		define( 'COINSNAP_CORE_PHP_VERSION', $php_min );
 	}
-} )( '1.1.1', __FILE__ );
+} )( '1.1.1', __FILE__, '7.4' );
 
 // Defined once, by the first copy of 1.2.0 or later that is included. Must keep its meaning in later versions.
 if ( ! function_exists( 'coinsnap_core_active' ) ) {
@@ -71,19 +73,21 @@ if ( ! function_exists( 'coinsnap_core_active' ) ) {
 		return $active;
 	}
 
-	// PHP version check: the active copy loads nothing on an older PHP.
-	if ( version_compare( PHP_VERSION, COINSNAP_CORE_PHP_VERSION, '<' ) ) {
-		add_action( 'admin_notices', function () {
-			echo '<div class="notice notice-error"><p>';
-			printf(
-				/* translators: 1: required PHP version 2: current PHP version */
-				esc_html__( 'Coinsnap Core requires PHP %1$s or higher. You are running %2$s.', 'coinsnap-core' ),
-				esc_html( COINSNAP_CORE_PHP_VERSION ),
-				esc_html( PHP_VERSION )
-			);
-			echo '</p></div>';
-		} );
-	}
+	// PHP version check: on a PHP older than the active copy's minimum, nothing loads and admins see a notice.
+	add_action( 'admin_notices', function () {
+		$php_min = $GLOBALS['coinsnap_core_php_min'][ coinsnap_core_active()['version'] ];
+		if ( version_compare( PHP_VERSION, $php_min, '>=' ) ) {
+			return;
+		}
+		echo '<div class="notice notice-error"><p>';
+		printf(
+			/* translators: 1: required PHP version 2: current PHP version */
+			esc_html__( 'Coinsnap Core requires PHP %1$s or higher. You are running %2$s.', 'coinsnap-core' ),
+			esc_html( $php_min ),
+			esc_html( PHP_VERSION )
+		);
+		echo '</p></div>';
+	} );
 
 	// Shared constants for backward compatibility with existing plugins.
 	if ( ! defined( 'COINSNAP_SERVER_URL' ) ) {
@@ -114,11 +118,12 @@ if ( ! function_exists( 'coinsnap_core_active' ) ) {
 		if ( strpos( $class, $prefix ) !== 0 ) {
 			return;
 		}
-		if ( version_compare( PHP_VERSION, COINSNAP_CORE_PHP_VERSION, '<' ) ) {
+		$active = coinsnap_core_active();
+		if ( version_compare( PHP_VERSION, $GLOBALS['coinsnap_core_php_min'][ $active['version'] ], '<' ) ) {
 			return;
 		}
 
-		$src = coinsnap_core_active()['dir'] . 'src/';
+		$src = $active['dir'] . 'src/';
 		if ( null === $map ) {
 			$map = require $src . 'class-map.php';
 		}

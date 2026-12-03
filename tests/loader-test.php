@@ -45,13 +45,19 @@ function mark_copy(string $dir, string $marker): void {
     $src = substr($src, 0, -1) . "\n\tconst FIXTURE = '" . $marker . "';\n}\n";
     file_put_contents($file, $src);
 }
-// A copy of the current core at $version, in <tmp>/<name>/.
-function make_copy(string $version, string $name = ''): string {
+// A copy of the current core at $version, in <tmp>/<name>/, optionally with another minimum PHP version.
+function make_copy(string $version, string $name = '', string $php_min = ''): string {
     global $CORE, $TMP, $REPO_VERSION;
     $dir = "$TMP/" . ($name !== '' ? $name : "copy-$version");
     copy_tree("$CORE/src", "$dir/src");
     copy_tree("$CORE/assets", "$dir/assets");
-    file_put_contents("$dir/coinsnap-core.php", set_version((string) file_get_contents("$CORE/coinsnap-core.php"), $REPO_VERSION, $version));
+    $php = set_version((string) file_get_contents("$CORE/coinsnap-core.php"), $REPO_VERSION, $version);
+    if ($php_min !== '') {
+        // The minimum PHP is the last argument of the registration call: ( '<version>', __FILE__, '<php min>' ).
+        $php = preg_replace("/(__FILE__,\\s*)'[^']*'(\\s*\\)\\s*;)/", "\${1}'" . $php_min . "'\${2}", $php, 1, $n);
+        t("fixture $version: minimum PHP rewritten to $php_min", $n === 1);
+    }
+    file_put_contents("$dir/coinsnap-core.php", $php);
     mark_copy($dir, $name !== '' ? $name : $version);
     return $dir;
 }
@@ -77,7 +83,7 @@ error_reporting(-1);
 ini_set('display_errors', '1');
 define('ABSPATH', '/tmp/wp/');
 $GLOBALS['opts'] = [];
-function add_action(...$a) {}
+function add_action($hook, $cb = null, ...$a) { $GLOBALS['actions'][$hook][] = $cb; }
 function get_option($k, $d = false) { return $GLOBALS['opts'][$k] ?? $d; }
 function update_option($k, $v, $a = null) { $GLOBALS['opts'][$k] = $v; return true; }
 function plugin_dir_path($f) { return dirname($f) . '/'; }
@@ -86,6 +92,7 @@ function esc_html__($s, $d = null) { return $s; }
 function esc_html($s) { return $s; }
 function current_user_can($c) { return true; }
 function active() { return function_exists('coinsnap_core_active') ? coinsnap_core_active() : null; }
+function notices() { ob_start(); foreach ($GLOBALS['actions']['admin_notices'] ?? [] as $cb) { $cb(); } return ob_get_clean(); }
 
 PHP;
     $file = "$TMP/scenario-" . md5($includes . $body) . '.php';
@@ -151,6 +158,24 @@ t('unknown class: class_exists false', ($r['exists'] ?? null) === false);
 check_clean('1.9.0 and 1.10.0', $r, $raw);
 t('1.9.0 and 1.10.0: class from 1.10.0', ($r['fixture'] ?? null) === '1.10.0');
 t('1.9.0 and 1.10.0: active version 1.10.0', ($r['active']['version'] ?? null) === '1.10.0');
+
+// Minimum PHP of the active copy is enforced: no class loads and the admin notice names both versions.
+$minimum = 'echo json_encode(["exists" => class_exists("CoinsnapCore\\\\PluginInstance"), "notice" => notices(), "active" => active()]);';
+[$r, $raw] = run_scenario([make_copy('1.2.0', 'copy-php99', '99.0')], $minimum);
+check_clean('active copy needs PHP 99.0', $r, $raw);
+t('active copy needs PHP 99.0: no class loads', ($r['exists'] ?? null) === false);
+t('active copy needs PHP 99.0: notice names required and running PHP', strpos((string) ($r['notice'] ?? ''), 'requires PHP 99.0') !== false && strpos((string) ($r['notice'] ?? ''), 'running ' . PHP_VERSION) !== false);
+
+[$r, $raw] = run_scenario([make_copy('1.2.0', 'copy-1.2.0-php74', '7.4'), make_copy('1.3.0', 'copy-1.3.0-php99', '99.0')], $minimum);
+check_clean('1.2.0 (PHP 7.4) then 1.3.0 (PHP 99.0)', $r, $raw);
+t('1.2.0 (PHP 7.4) then 1.3.0 (PHP 99.0): 1.3.0 is active', ($r['active']['version'] ?? null) === '1.3.0');
+t('1.2.0 (PHP 7.4) then 1.3.0 (PHP 99.0): its minimum is enforced, no class loads', ($r['exists'] ?? null) === false);
+t('1.2.0 (PHP 7.4) then 1.3.0 (PHP 99.0): notice names PHP 99.0', strpos((string) ($r['notice'] ?? ''), 'requires PHP 99.0') !== false);
+
+[$r, $raw] = run_scenario([make_copy('1.3.0', 'copy-1.3.0-php74', '7.4'), make_copy('1.2.0', 'copy-1.2.0-php99', '99.0')], $minimum);
+check_clean('1.3.0 (PHP 7.4) then 1.2.0 (PHP 99.0)', $r, $raw);
+t('1.3.0 (PHP 7.4) then 1.2.0 (PHP 99.0): classes load', ($r['exists'] ?? null) === true);
+t('1.3.0 (PHP 7.4) then 1.2.0 (PHP 99.0): no notice', ($r['notice'] ?? null) === '');
 
 remove_tree($TMP);
 
