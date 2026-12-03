@@ -1,0 +1,471 @@
+{
+    "CoinsnapCore\\Admin\\AjaxHandlers": {
+        "get_store_payment_methods": {
+            "static": true,
+            "required": 3,
+            "total": 3
+        },
+        "handle_btcpay_url": {
+            "static": true,
+            "required": 1,
+            "total": 1
+        },
+        "handle_connection_check": {
+            "static": true,
+            "required": 1,
+            "total": 1
+        },
+        "send_json": {
+            "static": true,
+            "required": 1,
+            "total": 1
+        }
+    },
+    "CoinsnapCore\\Admin\\LogsPage": {
+        "render_page_for": {
+            "static": true,
+            "required": 2,
+            "total": 2
+        }
+    },
+    "CoinsnapCore\\Admin\\SettingsPage": {
+        "get_settings_for": {
+            "static": true,
+            "required": 1,
+            "total": 1
+        },
+        "is_configured": {
+            "static": true,
+            "required": 1,
+            "total": 1
+        },
+        "maybe_show_setup_notice": {
+            "static": true,
+            "required": 1,
+            "total": 1
+        },
+        "register_for": {
+            "static": true,
+            "required": 1,
+            "total": 1
+        },
+        "render_page_for": {
+            "static": true,
+            "required": 1,
+            "total": 1
+        },
+        "sanitize_for": {
+            "static": true,
+            "required": 2,
+            "total": 2
+        },
+        "update_settings_for": {
+            "static": true,
+            "required": 2,
+            "total": 2
+        }
+    },
+    "CoinsnapCore\\Admin\\TransactionsPage": {
+        "render_page_for": {
+            "static": true,
+            "required": 1,
+            "total": 1
+        }
+    },
+    "CoinsnapCore\\Auth\\BTCPayAuthorizer": {
+        "acceptable_key_store": {
+            "static": true,
+            "required": 1,
+            "total": 1
+        },
+        "get_authorize_url": {
+            "static": true,
+            "required": 2,
+            "total": 7
+        },
+        "register_callback": {
+            "static": true,
+            "required": 1,
+            "total": 1
+        },
+        "state_key": {
+            "static": true,
+            "required": 1,
+            "total": 1
+        },
+        "update_settings": {
+            "static": true,
+            "required": 2,
+            "total": 2
+        }
+    },
+    "CoinsnapCore\\CoinsnapConstants": [],
+    "CoinsnapCore\\Database\\PaymentTable": {
+        "activate": {
+            "static": true,
+            "required": 1,
+            "total": 1
+        },
+        "mark_paid_once": {
+            "static": true,
+            "required": 2,
+            "total": 2
+        },
+        "table_name": {
+            "static": true,
+            "required": 1,
+            "total": 2
+        }
+    },
+    "CoinsnapCore\\Interfaces\\PaymentProviderInterface": {
+        "check_invoice_status": {
+            "static": false,
+            "required": 1,
+            "total": 1
+        },
+        "check_webhook": {
+            "static": false,
+            "required": 0,
+            "total": 0
+        },
+        "create_invoice": {
+            "static": false,
+            "required": 4,
+            "total": 4
+        },
+        "get_store": {
+            "static": false,
+            "required": 0,
+            "total": 0
+        },
+        "handle_webhook": {
+            "static": false,
+            "required": 1,
+            "total": 1
+        },
+        "register_webhook": {
+            "static": false,
+            "required": 0,
+            "total": 0
+        }
+    },
+    "CoinsnapCore\\PluginInstance": {
+        "__construct": {
+            "static": false,
+            "required": 1,
+            "total": 1
+        },
+        "get": {
+            "static": false,
+            "required": 1,
+            "total": 2
+        },
+        "option_key": {
+            "static": false,
+            "required": 0,
+            "total": 0
+        },
+        "referral_code": {
+            "static": false,
+            "required": 0,
+            "total": 0
+        },
+        "rest_namespace": {
+            "static": false,
+            "required": 0,
+            "total": 0
+        },
+        "table_suffix": {
+            "static": false,
+            "required": 0,
+            "total": 0
+        },
+        "webhook_key": {
+            "static": false,
+            "required": 0,
+            "total": 0
+        }
+    },
+    "CoinsnapCore\\Providers\\BTCPayProvider": {
+        "__construct": {
+            "static": false,
+            "required": 1,
+            "total": 1
+        },
+        "check_invoice_status": {
+            "static": false,
+            "required": 1,
+            "total": 1
+        },
+        "check_webhook": {
+            "static": false,
+            "required": 0,
+            "total": 0
+        },
+        "create_invoice": {
+            "static": false,
+            "required": 4,
+            "total": 4
+        },
+        "get_store": {
+            "static": false,
+            "required": 0,
+            "total": 0
+        },
+        "handle_webhook": {
+            "static": false,
+            "required": 1,
+            "total": 1
+        },
+        "register_webhook": {
+            "static": false,
+            "required": 0,
+            "total": 0
+        },
+        "verify_signature": {
+            "static": false,
+            "required": 0,
+            "total": 0
+        }
+    },
+    "CoinsnapCore\\Providers\\CoinsnapProvider": {
+        "__construct": {
+            "static": false,
+            "required": 1,
+            "total": 1
+        },
+        "check_invoice_status": {
+            "static": false,
+            "required": 1,
+            "total": 1
+        },
+        "check_webhook": {
+            "static": false,
+            "required": 0,
+            "total": 0
+        },
+        "create_invoice": {
+            "static": false,
+            "required": 4,
+            "total": 4
+        },
+        "get_store": {
+            "static": false,
+            "required": 0,
+            "total": 0
+        },
+        "handle_webhook": {
+            "static": false,
+            "required": 1,
+            "total": 1
+        },
+        "register_webhook": {
+            "static": false,
+            "required": 0,
+            "total": 0
+        },
+        "verify_signature": {
+            "static": false,
+            "required": 0,
+            "total": 0
+        }
+    },
+    "CoinsnapCore\\Rest\\WebhookHelper": {
+        "check_request": {
+            "static": true,
+            "required": 3,
+            "total": 3
+        },
+        "log": {
+            "static": true,
+            "required": 3,
+            "total": 4
+        },
+        "parse_webhook": {
+            "static": true,
+            "required": 2,
+            "total": 3
+        },
+        "verify_btcpay_signature": {
+            "static": true,
+            "required": 1,
+            "total": 1
+        },
+        "verify_coinsnap_signature": {
+            "static": true,
+            "required": 1,
+            "total": 1
+        }
+    },
+    "CoinsnapCore\\Util\\ExchangeRates": {
+        "check_payment_data": {
+            "static": true,
+            "required": 2,
+            "total": 4
+        },
+        "get_currencies": {
+            "static": true,
+            "required": 0,
+            "total": 0
+        },
+        "load_rates": {
+            "static": true,
+            "required": 0,
+            "total": 0
+        }
+    },
+    "CoinsnapCore\\Util\\HttpClient": {
+        "api_headers": {
+            "static": true,
+            "required": 1,
+            "total": 1
+        },
+        "request": {
+            "static": true,
+            "required": 2,
+            "total": 5
+        }
+    },
+    "CoinsnapCore\\Util\\InvoiceMetadata": {
+        "build": {
+            "static": true,
+            "required": 2,
+            "total": 2
+        }
+    },
+    "CoinsnapCore\\Util\\LogLevels": {
+        "get_level_names": {
+            "static": true,
+            "required": 0,
+            "total": 0
+        },
+        "get_level_value": {
+            "static": true,
+            "required": 1,
+            "total": 1
+        },
+        "get_levels": {
+            "static": true,
+            "required": 0,
+            "total": 0
+        },
+        "is_valid_level": {
+            "static": true,
+            "required": 1,
+            "total": 1
+        }
+    },
+    "CoinsnapCore\\Util\\Logger": {
+        "__construct": {
+            "static": false,
+            "required": 0,
+            "total": 3
+        },
+        "alert": {
+            "static": false,
+            "required": 1,
+            "total": 2
+        },
+        "clear_log": {
+            "static": false,
+            "required": 0,
+            "total": 0
+        },
+        "critical": {
+            "static": false,
+            "required": 1,
+            "total": 2
+        },
+        "debug": {
+            "static": false,
+            "required": 1,
+            "total": 2
+        },
+        "emergency": {
+            "static": false,
+            "required": 1,
+            "total": 2
+        },
+        "error": {
+            "static": false,
+            "required": 1,
+            "total": 2
+        },
+        "get_log_file_path": {
+            "static": false,
+            "required": 0,
+            "total": 0
+        },
+        "get_log_file_size": {
+            "static": false,
+            "required": 0,
+            "total": 0
+        },
+        "get_recent_entries": {
+            "static": false,
+            "required": 0,
+            "total": 2
+        },
+        "info": {
+            "static": false,
+            "required": 1,
+            "total": 2
+        },
+        "log": {
+            "static": false,
+            "required": 2,
+            "total": 3
+        },
+        "notice": {
+            "static": false,
+            "required": 1,
+            "total": 2
+        },
+        "warning": {
+            "static": false,
+            "required": 1,
+            "total": 2
+        }
+    },
+    "CoinsnapCore\\Util\\ProviderFactory": {
+        "create": {
+            "static": true,
+            "required": 1,
+            "total": 2
+        }
+    },
+    "CoinsnapCore\\Webhook\\InvoiceCheck": {
+        "created_here": {
+            "static": true,
+            "required": 2,
+            "total": 2
+        },
+        "is_paid": {
+            "static": true,
+            "required": 4,
+            "total": 4
+        },
+        "record": {
+            "static": true,
+            "required": 4,
+            "total": 4
+        },
+        "to_minor_units": {
+            "static": true,
+            "required": 1,
+            "total": 1
+        }
+    },
+    "CoinsnapCore\\Webhook\\Signature": {
+        "btcpayProblem": {
+            "static": true,
+            "required": 3,
+            "total": 3
+        },
+        "coinsnapProblem": {
+            "static": true,
+            "required": 4,
+            "total": 4
+        }
+    }
+}

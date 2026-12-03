@@ -3,81 +3,10 @@
 // Usage: php tests/security-test.php [/path/to/coinsnap-core]
 declare(strict_types=1);
 if (PHP_SAPI !== 'cli') { exit; }
-error_reporting(-1);
-ini_set('display_errors', '1');
-set_error_handler(function ($no, $str, $file, $line) { throw new ErrorException($str, 0, $no, $file, $line); });
 
 $CORE = rtrim($argv[1] ?? dirname(__DIR__), '/');
-define('ABSPATH', '/tmp/wp/');
-define('DAY_IN_SECONDS', 86400);
-define('MINUTE_IN_SECONDS', 60);
-define('EP_ROOT', 64);
+require __DIR__ . '/stubs.php';
 
-// ---------- WP stubs ----------
-$GLOBALS['opts'] = []; $GLOBALS['trans'] = []; $GLOBALS['http'] = []; $GLOBALS['http_log'] = []; $GLOBALS['doing_wrong'] = 0;
-function get_option($k, $d = false) { return array_key_exists($k, $GLOBALS['opts']) ? $GLOBALS['opts'][$k] : $d; }
-function update_option($k, $v, $a = null) { $GLOBALS['opts'][$k] = $v; return true; }
-function delete_option($k) { unset($GLOBALS['opts'][$k]); return true; }
-function get_transient($k) { return $GLOBALS['trans'][$k] ?? false; }
-function set_transient($k, $v, $e = 0) { $GLOBALS['trans'][$k] = $v; return true; }
-function delete_transient($k) { unset($GLOBALS['trans'][$k]); return true; }
-function add_action(...$a) {} function add_filter(...$a) {}
-function plugin_dir_path($f) { return dirname($f) . '/'; }
-function plugin_dir_url($f) { return 'https://example.test/wp-content/plugins/coinsnap-core/'; }
-function __($s, $d = null) { return $s; }
-function esc_html__($s, $d = null) { return $s; }
-function get_home_url() { return 'https://shop.example.test'; }
-function home_url($p = '') { return 'https://shop.example.test/' . ltrim($p, '/'); }
-function wp_json_encode($v) { return json_encode($v); }
-function sanitize_text_field($s) { return trim(strip_tags((string) $s)); }
-function sanitize_url($s) { return trim((string) $s); }
-function esc_url_raw($s) { return trim((string) $s); }
-function wp_unslash($s) { return $s; }
-function _doing_it_wrong(...$a) { $GLOBALS['doing_wrong']++; }
-function do_action(...$a) {}
-function is_wp_error($x) { return $x instanceof WP_Error; }
-class WP_Error { public $c; public $m; function __construct($c = '', $m = '') { $this->c = $c; $this->m = $m; } function get_error_code() { return $this->c; } function get_error_message() { return $this->m; } }
-function wp_upload_dir() { return ['basedir' => $GLOBALS['UPLOADS']]; }
-function wp_mkdir_p($d) { return is_dir($d) || mkdir($d, 0777, true); }
-function wp_hash($s) { return hash_hmac('md5', $s, 'site-salt'); }
-function current_time($f) { return gmdate('Y-m-d H:i:s'); }
-// Fake HTTP: queue of responses matched by substring of "METHOD url"
-function wp_remote_request($url, $args = []) {
-    $GLOBALS['http_log'][] = ($args['method'] ?? 'GET') . ' ' . $url;
-    foreach ($GLOBALS['http'] as $i => [$match, $resp]) {
-        if (strpos(($args['method'] ?? 'GET') . ' ' . $url, $match) !== false) {
-            return is_callable($resp) ? $resp($url, $args) : $resp;
-        }
-    }
-    return new WP_Error('http', 'no route');
-}
-function wp_remote_retrieve_response_code($r) { return is_array($r) ? ($r['code'] ?? 0) : ''; }
-function wp_remote_retrieve_body($r) { return is_array($r) ? ($r['body'] ?? '') : ''; }
-function resp(int $code, $body) { return ['code' => $code, 'body' => is_string($body) ? $body : json_encode($body)]; }
-
-// Fake wpdb that understands the queries the core issues.
-class FakeWpdb {
-    public $prefix = 'wp_'; public $tables = []; // table => [invoice_id => status]
-    function prepare($q, ...$args) { foreach ($args as $a) { $q = preg_replace('/%s/', "'" . addslashes((string) $a) . "'", $q, 1); } return $q; }
-    function get_var($q) {
-        if (preg_match("/^SHOW TABLES LIKE '([^']+)'/", $q, $m)) { return isset($this->tables[$m[1]]) ? $m[1] : null; }
-        if (preg_match("/SELECT id FROM (\S+) WHERE payment_invoice_id = '([^']*)'/", $q, $m)) { return isset($this->tables[$m[1]][$m[2]]) ? '1' : null; }
-        throw new RuntimeException("unexpected get_var: $q");
-    }
-    function query($q) {
-        if (preg_match("/UPDATE (\S+) SET payment_status = 'paid' WHERE payment_invoice_id = '([^']*)' AND payment_status IN \('unpaid', 'failed'\)/", $q, $m)) {
-            $s = $this->tables[$m[1]][$m[2]] ?? null;
-            if ($s === 'unpaid' || $s === 'failed') { $this->tables[$m[1]][$m[2]] = 'paid'; return 1; }
-            return 0;
-        }
-        throw new RuntimeException("unexpected query: $q");
-    }
-}
-$GLOBALS['wpdb'] = new FakeWpdb();
-class FakeRequest { private $b; private $h; function __construct($b, $h) { $this->b = $b; $this->h = array_change_key_case($h); }
-    function get_body() { return $this->b; } function get_header($n) { return $this->h[strtolower($n)] ?? null; } }
-
-$GLOBALS['UPLOADS'] = sys_get_temp_dir() . '/core-test-uploads-' . getmypid();
 require $CORE . '/coinsnap-core.php';
 
 use CoinsnapCore\PluginInstance;
