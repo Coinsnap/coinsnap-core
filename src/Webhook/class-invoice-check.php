@@ -89,8 +89,10 @@ class InvoiceCheck {
      *
      * Indexed records (written since core 1.3.0), oldest first: a record older than $days is deleted,
      * unless the invoice's row in the payment table is 'unpaid': then it is kept until it is
-     * UNPAID_KEEP_DAYS old, whatever $days is. The record's own 't' decides; the time in the index only
-     * chooses what to look at, so a lost or wrong index entry never deletes a record that should stay.
+     * UNPAID_KEEP_DAYS old, whatever $days is. A plugin without a payment table has no status to read:
+     * its records are deleted at $days, unpaid or not. The record's own 't' decides; the time in the index
+     * only chooses what to look at, so a lost or wrong index entry never deletes a record that should stay.
+     * Entries record() dropped from a full index (see INDEX_MAX) are not looked at: their records stay.
      *
      * Records written before the index existed (core 1.1.x/1.2.0, no 't') are found once, by walking the
      * plugin's payment table 500 rows per run (cursor option coinsnap_core_inv_legacy_<md5(option_key)>);

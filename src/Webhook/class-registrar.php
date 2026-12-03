@@ -63,7 +63,7 @@ class Registrar {
 	 * is removed (its webhook is gone). A list that can't be read never leads to any write.
 	 *
 	 * @param PluginInstance $instance Plugin config.
-	 * @param bool           $force    Replace the secret even when everything matches.
+	 * @param bool           $force    Delete our webhook(s) and create a new one with a new secret, even when everything matches.
 	 * @return array { ok: bool, changed: bool, reason: string, status: int } reason is '' on success, else
 	 *               the provider's message (plain text, at most 200 characters), 'not configured',
 	 *               'API unavailable' or 'refused'. A reply that contains the secret, the saved secret
