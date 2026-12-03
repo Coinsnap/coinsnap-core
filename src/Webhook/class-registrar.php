@@ -41,6 +41,9 @@ class Registrar {
 	/** Longest provider message passed on to the admin. */
 	private const MAX_REASON = 200;
 
+	/** How long a non-forced ensure() waits after a refused or failed request (guide 6.15: writes are limited per day). */
+	public const BACKOFF_SECONDS = 300;
+
 	/**
 	 * Make sure the provider has this plugin's webhook with a secret the site knows.
 	 *
@@ -68,6 +71,11 @@ class Registrar {
 	 *               could not be read, 0 for a network error or when nothing was refused.
 	 *               After the webhook, whatever the outcome, old amount records are removed with
 	 *               InvoiceCheck::purge() at most once a day; that never changes the result.
+	 *
+	 * Back-off: when a POST, PUT or DELETE is refused or fails, or the list can't be read, the transient
+	 * "<menu_slug>_webhook_backoff" ( [ reason, status ] ) is set for BACKOFF_SECONDS. While it is set, a
+	 * call without $force asks nothing and returns ok false with the saved reason and status. $force
+	 * ignores and clears it; a success clears it; SettingsPage clears it when the credentials change.
 	 */
 	public static function ensure( PluginInstance $instance, bool $force = false ): array {
 		$result = self::ensure_webhook( $instance, $force );
@@ -94,6 +102,19 @@ class Registrar {
 		if ( ! self::is_configured( $cfg ) ) {
 			return self::fail( $instance, self::NOT_CONFIGURED );
 		}
+		if ( $force ) {
+			delete_transient( self::backoff_key( $instance ) );
+		} else {
+			$backoff = get_transient( self::backoff_key( $instance ) );
+			if ( is_array( $backoff ) ) {
+				return array(
+					'ok'      => false,
+					'changed' => false,
+					'reason'  => (string) ( $backoff['reason'] ?? self::API_UNAVAILABLE ),
+					'status'  => (int) ( $backoff['status'] ?? 0 ),
+				);
+			}
+		}
 		$url = self::url( $instance, $cfg['provider'] );
 
 		$record = self::record( $instance, $cfg['provider'] );
@@ -102,7 +123,7 @@ class Registrar {
 		if ( null === $list ) {
 			// An API error is never "no webhook": write nothing, keep the record.
 			self::log( $instance, 'error', 'webhook list failed', $answer, self::message( $answer['body'], self::known_secrets( $cfg, $record ) ) );
-			return self::fail( $instance, self::API_UNAVAILABLE, $answer['code'] );
+			return self::refused( $instance, self::API_UNAVAILABLE, $answer['code'] );
 		}
 
 		$route   = '/' . $instance->rest_namespace() . '/webhook/' . $cfg['provider'];
@@ -227,7 +248,7 @@ class Registrar {
 			}
 			$reason = self::reason( $answer, self::known_secrets( $cfg, $record ) );
 			self::log( $instance, 'error', 'webhook delete failed', $answer, $reason );
-			return self::fail( $instance, $reason, $answer['code'] );
+			return self::refused( $instance, $reason, $answer['code'] );
 		}
 		return null;
 	}
@@ -241,7 +262,7 @@ class Registrar {
 		if ( $answer['code'] < 200 || $answer['code'] >= 300 ) {
 			$reason = self::reason( $answer, self::known_secrets( $cfg, $record ) );
 			self::log( $instance, 'error', 'webhook update failed', $answer, $reason );
-			return self::fail( $instance, $reason, $answer['code'] );
+			return self::refused( $instance, $reason, $answer['code'] );
 		}
 		$record['url'] = $url;
 		if ( ! isset( $record['store_id'] ) || '' === $record['store_id'] ) {
@@ -271,7 +292,7 @@ class Registrar {
 			if ( $deleted ) {
 				self::remove_record( $instance, $cfg['provider'] );
 			}
-			return self::fail( $instance, $reason, $answer['code'] );
+			return self::refused( $instance, $reason, $answer['code'] );
 		}
 
 		// The secret the provider will sign with: the one in the reply when it carries one, else the one sent.
@@ -292,9 +313,10 @@ class Registrar {
 		return self::succeeded( $instance, true );
 	}
 
-	/** A successful run: the last error is cleared. */
+	/** A successful run: the last error and the back-off are cleared. */
 	private static function succeeded( PluginInstance $instance, bool $changed ): array {
 		delete_transient( self::error_key( $instance ) );
+		delete_transient( self::backoff_key( $instance ) );
 		return array( 'ok' => true, 'changed' => $changed, 'reason' => '', 'status' => 0 );
 	}
 
@@ -570,8 +592,30 @@ class Registrar {
 		return array( 'ok' => false, 'changed' => false, 'reason' => $reason, 'status' => $status );
 	}
 
+	/** A request was refused or failed: fail(), and no new attempt without $force for BACKOFF_SECONDS. */
+	private static function refused( PluginInstance $instance, string $reason, int $status ): array {
+		set_transient(
+			self::backoff_key( $instance ),
+			array(
+				'reason' => $reason,
+				'status' => $status,
+			),
+			self::BACKOFF_SECONDS
+		);
+		return self::fail( $instance, $reason, $status );
+	}
+
 	private static function error_key( PluginInstance $instance ): string {
 		return $instance->get( 'menu_slug' ) . '_webhook_error';
+	}
+
+	/**
+	 * Transient that holds the back-off after a refused or failed request.
+	 *
+	 * @internal Also cleared by SettingsPage::sanitize_for() when the credentials change.
+	 */
+	public static function backoff_key( PluginInstance $instance ): string {
+		return $instance->get( 'menu_slug' ) . '_webhook_backoff';
 	}
 
 	/**

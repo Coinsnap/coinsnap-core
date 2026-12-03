@@ -17,7 +17,7 @@ function get_option($k, $d = false) { return array_key_exists($k, $GLOBALS['opts
 function update_option($k, $v, $a = null) { $GLOBALS['opts'][$k] = $v; $GLOBALS['autoload'][$k] = $a; return true; }
 function delete_option($k) { unset($GLOBALS['opts'][$k]); return true; }
 function get_transient($k) { return $GLOBALS['trans'][$k] ?? false; }
-function set_transient($k, $v, $e = 0) { $GLOBALS['trans'][$k] = $v; return true; }
+function set_transient($k, $v, $e = 0) { $GLOBALS['trans'][$k] = $v; $GLOBALS['trans_exp'][$k] = $e; return true; }
 function delete_transient($k) { unset($GLOBALS['trans'][$k]); return true; }
 function add_action($hook = '', $cb = null, ...$a) { $GLOBALS['actions'][$hook][] = $cb; } function add_filter(...$a) {}
 // Settings errors as WordPress collects them: [setting, code, message, type].

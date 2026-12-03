@@ -396,7 +396,16 @@ class SettingsPage {
 		if ( ! is_array( $stored ) ) {
 			$stored = array();
 		}
-		return array_merge( $stored, $sanitized );
+		$saved = array_merge( $stored, $sanitized );
+
+		// New credentials are tried at once: the webhook back-off after a refused request is cleared.
+		foreach ( array( 'payment_provider', 'coinsnap_api_base', 'coinsnap_store_id', 'coinsnap_api_key', 'btcpay_host', 'btcpay_store_id', 'btcpay_api_key' ) as $field ) {
+			if ( (string) ( $saved[ $field ] ?? $old[ $field ] ?? '' ) !== (string) ( $old[ $field ] ?? '' ) ) {
+				delete_transient( \CoinsnapCore\Webhook\Registrar::backoff_key( $inst ) );
+				break;
+			}
+		}
+		return $saved;
 	}
 
 	/**

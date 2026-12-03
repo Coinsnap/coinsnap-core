@@ -1159,6 +1159,7 @@ foreach (['coinsnap', 'btcpay'] as $prov) {
     t("reg $prov POST refused: record unchanged", $old === rec($prov) && 1 === reqs('POST'));
     t("reg $prov POST refused: status 400", 400 === ($r["status"] ?? null));
     $GLOBALS['http'] = [['GET ', $empty_list[$prov]], ['POST ', resp(200, ['id' => 'NEW2'])]];
+    unset($GLOBALS['trans']['plugR_webhook_backoff']); // the 5-minute back-off has run out
     t("reg $prov success after a refusal clears last_error", true === Registrar::ensure($R)['ok'] && '' === Registrar::last_error($R));
     reg_setup($prov, $empty_list[$prov], resp(403, ['message' => '<b>Store</b> limit ' . str_repeat('x', 400)]));
     $r = Registrar::ensure($R);
@@ -1265,6 +1266,84 @@ $rl = ($GLOBALS['reg_log'] ?? '') . log_text($R);
 t('reg log is written', strpos($rl, 'webhook') !== false);
 $leaks = array_filter(array_unique($GLOBALS['reg_secrets']), function ($s) use ($rl) { return is_string($s) && strlen($s) >= 8 && strpos($rl, $s) !== false; });
 t('reg no secret in the log (' . count(array_unique($GLOBALS['reg_secrets'])) . ' secrets checked)', [] === $leaks && count($GLOBALS['reg_secrets']) > 20);
+
+// ---------- Registrar: back-off after a refused write ----------
+// A refused or failed POST, PUT or DELETE, or an unreadable list, sets <menu_slug>_webhook_backoff for 5 minutes;
+// while it is set a non-forced ensure() asks nothing and returns the saved reason and status (guide 6.15:
+// creates and URL changes are limited per day, "Do not re-register on every page view").
+function backoff() { return $GLOBALS['trans']['plugR_webhook_backoff'] ?? null; }
+foreach (['coinsnap', 'btcpay'] as $prov) {
+    $url = Registrar::url($R, $prov);
+    $limit = 'This store has reached its webhook limit.';
+    reg_setup($prov, $empty_list[$prov], resp(403, ['message' => $limit]));
+    $r1 = Registrar::ensure($R);
+    t("bo $prov refused POST: the first call asked the provider", 1 === starts('GET ') && 1 === starts('POST '));
+    t("bo $prov refused POST: back-off set for 5 minutes with reason and status", ['reason' => $limit, 'status' => 403] === backoff() && 300 === ($GLOBALS['trans_exp']['plugR_webhook_backoff'] ?? null));
+    $GLOBALS['http_log'] = [];
+    $r2 = Registrar::ensure($R);
+    t("bo $prov second call, not forced: no request", 0 === starts('GET ') && 0 === starts('POST ') && 0 === starts('PUT ') && 0 === starts('DELETE ') && [] === $GLOBALS['http_log']);
+    t("bo $prov second call, not forced: same reason and status", ['ok' => false, 'changed' => false, 'reason' => $limit, 'status' => 403] === $r2 && $r1 === $r2);
+    // Forced: the back-off is ignored and cleared; requests are made.
+    $GLOBALS['http'] = [['GET ', $empty_list[$prov]], ['POST ', resp(200, ['id' => 'NEW5'])]];
+    $GLOBALS['http_log'] = [];
+    $r = Registrar::ensure($R, true);
+    t("bo $prov forced call: requests made, ok", 1 === starts('GET ') && 1 === starts('POST ') && true === $r['ok'] && 'NEW5' === rec($prov)['id']);
+    t("bo $prov success clears the back-off", null === backoff());
+    // A forced call that fails sets it again with its own reason.
+    reg_setup($prov, $empty_list[$prov], resp(400, ['message' => 'Webhook URL must be a valid HTTPS URL.']));
+    $GLOBALS['trans']['plugR_webhook_backoff'] = ['reason' => 'older', 'status' => 429];
+    $r = Registrar::ensure($R, true);
+    t("bo $prov forced call ignores the back-off, a new refusal replaces it", 1 === starts('POST ') && ['reason' => 'Webhook URL must be a valid HTTPS URL.', 'status' => 400] === backoff() && 400 === $r['status']);
+    // A non-forced success (no back-off set) clears a stale one? Only when none is set can it run: check the clean state.
+    reg_setup($prov, $empty_list[$prov]);
+    t("bo $prov success leaves no back-off", true === Registrar::ensure($R)['ok'] && null === backoff());
+    // Every kind of failure sets it.
+    $kinds = [
+        'unreadable list (500)' => [resp(500, ['message' => 'boom']), null, null, null, false, 500],
+        'list network error' => [function () { return new WP_Error('http', 'timeout'); }, null, null, null, false, 0],
+        'POST network error' => [$empty_list[$prov], function () { return new WP_Error('http', 'timeout'); }, null, null, false, 0],
+        'refused DELETE (force)' => [resp(200, [['id' => 'W1', 'url' => $url]]), null, ['id' => 'W1', 'secret' => str_repeat('a3', 32), 'store_id' => 'STORE_B'], resp(403, ['message' => 'Forbidden']), true, 403],
+        'refused PUT (URL move)' => [resp(200, [['id' => 'W1', 'url' => 'https://old-host.test/wp-json/plugR/v1/webhook/' . $prov]]), resp(429, ['message' => 'Too many webhook URL changes today.']), ['id' => 'W1', 'secret' => str_repeat('a3', 32), 'store_id' => 'STORE_B'], null, false, 429],
+    ];
+    foreach ($kinds as $label => [$list, $write, $record, $delete, $force, $status]) {
+        reg_setup($prov, $list, $write, $record, $delete);
+        $r = Registrar::ensure($R, $force);
+        t("bo $prov $label: back-off set", false === $r['ok'] && is_array(backoff()) && $r['reason'] === backoff()['reason'] && $status === backoff()['status']);
+        $GLOBALS['http_log'] = [];
+        t("bo $prov $label: next non-forced call asks nothing", $r === Registrar::ensure($R) && [] === $GLOBALS['http_log']);
+    }
+}
+reset_state();
+Registrar::ensure($R);
+t('bo not configured: no back-off', null === backoff());
+// Saving settings with changed credentials clears it, so a corrected key is tried at once; other saves keep it.
+$bo_stored = ['payment_provider' => 'coinsnap', 'coinsnap_api_key' => 'csk_KEY', 'coinsnap_store_id' => 'STORE_B', 'coinsnap_api_base' => 'https://app.coinsnap.io', 'btcpay_host' => 'https://btc.test', 'btcpay_api_key' => 'btk_OLDKEY', 'btcpay_store_id' => 'STORE_B', 'log_level' => 'debug'];
+$bo_saves = [
+    'provider' => ['payment_provider' => 'btcpay'],
+    'Coinsnap store ID' => ['coinsnap_store_id' => 'STORE_C'],
+    'Coinsnap API key' => ['coinsnap_api_key' => 'csk_NEW'],
+    'Coinsnap API host' => ['coinsnap_api_base' => 'https://api2.coinsnap.test'],
+    'BTCPay store ID' => ['btcpay_store_id' => 'STORE_C'],
+    'BTCPay host' => ['btcpay_host' => 'https://new.test'],
+    'BTCPay API key' => ['btcpay_api_key' => 'btk_NEWKEY'],
+];
+foreach ($bo_saves as $label => $input) {
+    reset_state(); ss_forget();
+    $GLOBALS['opts']['plugR_settings'] = $bo_stored;
+    key_answer(resp(200, ['permissions' => perms('STORE_B')]));
+    $GLOBALS['trans']['plugR_webhook_backoff'] = ['reason' => 'Forbidden', 'status' => 403];
+    SettingsPage::sanitize_for($R, $input);
+    t("bo settings: changed $label clears the back-off", null === backoff());
+}
+foreach (['log level only' => ['log_level' => 'error'], 'same credentials, empty key fields' => ['coinsnap_store_id' => 'STORE_B', 'coinsnap_api_key' => '', 'btcpay_api_key' => ''], 'a BTCPay key BTCPay refuses' => ['btcpay_api_key' => 'btk_BAD']] as $label => $input) {
+    reset_state(); ss_forget();
+    $GLOBALS['opts']['plugR_settings'] = $bo_stored;
+    key_answer(resp(401, ['message' => 'Unauthorized']));
+    $GLOBALS['trans']['plugR_webhook_backoff'] = ['reason' => 'Forbidden', 'status' => 403];
+    SettingsPage::sanitize_for($R, $input);
+    t("bo settings: $label keeps the back-off", ['reason' => 'Forbidden', 'status' => 403] === backoff());
+}
+$GLOBALS['settings_errors'] = [];
 
 // ---------- Registrar: daily clean-up of amount records ----------
 // ensure() calls InvoiceCheck::purge() on every outcome, at most once a day; purge() never changes ensure()'s result.
