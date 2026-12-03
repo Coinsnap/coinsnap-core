@@ -155,7 +155,16 @@ class CoinsnapProvider implements PaymentProviderInterface {
 		}
 
 		$storeWebhooks = json_decode( wp_remote_retrieve_body( $res ), true );
-		if ( $code >= 200 && $code < 300 && is_array( $storeWebhooks ) ) {
+
+		// Guide 6.15: Coinsnap's reply for a store without webhooks is exactly 400 {"message":"No webhooks found."}.
+		if ( 400 === $code && is_array( $storeWebhooks ) && isset( $storeWebhooks['message'] ) && 'No webhooks found.' === $storeWebhooks['message'] ) {
+			return false;
+		}
+		if ( $code < 200 || $code >= 300 ) {
+			return true; // Not a readable list (401, 403, 429, other 4xx): unknown, not missing.
+		}
+
+		if ( is_array( $storeWebhooks ) ) {
 
 			// Registered webhooks analysis.
 			foreach ( $storeWebhooks as $webhook ) {
@@ -186,7 +195,7 @@ class CoinsnapProvider implements PaymentProviderInterface {
 
 			return $webhookExists;
 		}
-		return false;
+		return true; // 2xx without a readable list: unknown, not missing.
 	}
 
 	/**

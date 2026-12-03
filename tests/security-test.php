@@ -188,7 +188,8 @@ foreach (['coinsnap', 'btcpay'] as $prov) {
     $GLOBALS['http'] = [['GET', resp(200, [])]];
     t("$prov check_webhook missing = false", false === $p->check_webhook());
     $GLOBALS['http'] = [['GET', resp(401, ['error' => 'x'])]];
-    t("$prov check_webhook 401 = false", false === $p->check_webhook());
+    // 6.15: 401 is "could not be asked", not "missing" (was false until 1.2.0).
+    t("$prov check_webhook 401 = true (keep)", true === $p->check_webhook());
 }
 // Coinsnap answers the list of a store without webhooks with 400 {"message":"No webhooks found."}, not 200 [].
 // That is "missing" (register a new one), and a first connection registers without asking for the list.
@@ -206,6 +207,43 @@ t('coinsnap check_webhook first connection does not ask for the list', [] === $G
 $GLOBALS['http'] = [['POST', resp(200, ['id' => '7', 'secret' => 'NEW', 'url' => $hook, 'events' => ['New']])]];
 $r = (new CoinsnapProvider($A))->register_webhook();
 t('coinsnap register_webhook on an empty store returns id and secret', !isset($r['error']) && $r['result']['id'] === '7' && $r['result']['secret'] === 'NEW');
+
+// ---------- check_webhook: rule 6.15 ----------
+// Only a readable list without our webhook, or Coinsnap's exact 400 reply, means "register one".
+function cw615(string $prov, $answer) {
+    global $A;
+    reset_state();
+    $GLOBALS['opts']['plugA_settings'] = ['coinsnap_api_key' => 'k', 'coinsnap_store_id' => 's', 'btcpay_host' => 'https://btc.test', 'btcpay_api_key' => 'k', 'btcpay_store_id' => 's'];
+    $GLOBALS['opts']['plugA_webhook'] = [$prov => ['id' => 'wh1', 'secret' => 's']];
+    $GLOBALS['http'] = null === $answer ? [] : [['GET', $answer]];
+    $p   = $prov === 'btcpay' ? new BTCPayProvider($A) : new CoinsnapProvider($A);
+    $res = $p->check_webhook();
+    $bad = 0;
+    foreach ($GLOBALS['http_log'] as $e) { if (strpos(json_encode($e), '"DELETE"') !== false || strpos(json_encode($e), '"POST"') !== false) { $bad++; } }
+    return [$res, 0 === $bad];
+}
+$hook615 = 'https://shop.example.test/wp-json/plugA/v1/webhook/';
+$cases615 = [
+    ['coinsnap', '400 No webhooks found.', resp(400, ['message' => 'No webhooks found.']), false],
+    ['coinsnap', '400 other message', resp(400, ['message' => 'Store not found']), true],
+    ['coinsnap', '400 not json', resp(400, 'not json'), true],
+    ['coinsnap', '401', resp(401, ['message' => 'Unauthorized']), true],
+    ['coinsnap', '403', resp(403, []), true],
+    ['coinsnap', '429', resp(429, []), true],
+    ['coinsnap', '404', resp(404, []), true],
+    ['coinsnap', '500', resp(500, []), true],
+    ['coinsnap', 'network error', null, true],
+    ['coinsnap', '200 empty list', resp(200, []), false],
+    ['coinsnap', '200 list with our webhook', resp(200, [['id' => 'wh1', 'url' => $hook615 . 'coinsnap']]), true],
+    ['btcpay', '401', resp(401, []), true],
+    ['btcpay', '400 No webhooks found. (not a BTCPay reply)', resp(400, ['message' => 'No webhooks found.']), true],
+    ['btcpay', '200 empty list', resp(200, []), false],
+];
+foreach ($cases615 as [$prov, $label, $answer, $expect]) {
+    [$res, $clean] = cw615($prov, $answer);
+    t("6.15 $prov $label = " . ($expect ? 'true' : 'false'), $expect === $res);
+    if ($expect) { t("6.15 $prov $label: no DELETE or POST", $clean); }
+}
 
 // ---------- exchange rates: not needed for Coinsnap ----------
 reset_state();

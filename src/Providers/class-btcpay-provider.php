@@ -147,8 +147,12 @@ class BTCPayProvider implements PaymentProviderInterface {
 				return true; // Unknown, not missing: keep the stored webhook and secret.
 			}
 
+			if ( $code < 200 || $code >= 300 ) {
+				return true; // Not a readable list (401, 403, 429, any 4xx): unknown, not missing. BTCPay answers 200 [] for no webhooks.
+			}
+
 			$storeWebhooks = json_decode( wp_remote_retrieve_body( $res ), true );
-			if ( $code >= 200 && $code < 300 && is_array( $storeWebhooks ) ) {
+			if ( is_array( $storeWebhooks ) ) {
 
 				// Registered webhooks analysis.
 				foreach ( $storeWebhooks as $webhook ) {
@@ -177,7 +181,7 @@ class BTCPayProvider implements PaymentProviderInterface {
 
 				return $webhookExists;
 			}
-			return false;
+			return true; // 2xx without a readable list: unknown, not missing.
 		}
 		return false;
 	}
