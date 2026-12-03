@@ -19,6 +19,7 @@ use CoinsnapCore\Admin\SettingsPage;
 use CoinsnapCore\Providers\CoinsnapProvider;
 use CoinsnapCore\Providers\BTCPayProvider;
 use CoinsnapCore\Util\Logger;
+use CoinsnapCore\Webhook\Registrar;
 
 $pass = 0; $fail = 0;
 function t(string $name, bool $ok) { global $pass, $fail; if ($ok) { $pass++; } else { $fail++; echo "FAIL: $name\n"; } }
@@ -427,6 +428,206 @@ t('logger .htaccess present', is_file(dirname($f) . '/.htaccess'));
 $d = $GLOBALS['UPLOADS'] . '/plugY-logs'; @mkdir($d, 0777, true); file_put_contents("$d/plugY.log", "old\n");
 $ly = new Logger('plugY-logs', 'plugY.log');
 t('logger moves old public log', !file_exists("$d/plugY.log") && strpos((string) file_get_contents($ly->get_log_file_path()), 'old') === 0);
+
+// ---------- Registrar ----------
+// Webhook registration in core, against a fake API that answers like guide 6.15 describes.
+$R = new PluginInstance(['option_key' => 'plugR_settings', 'webhook_key' => 'plugR_webhook', 'rest_namespace' => 'plugR/v1', 'menu_slug' => 'plugR', 'log_dir_name' => 'plugR-logs', 'log_file_name' => 'plugR.log']);
+$RS = new PluginInstance(['option_key' => 'plugR_settings', 'webhook_key' => 'plugR_webhook', 'rest_namespace' => 'plugR/v1', 'menu_slug' => 'plugR', 'log_dir_name' => 'plugR-logs', 'log_file_name' => 'plugR.log', 'webhook_events' => ['Settled']]);
+$GLOBALS['reg_secrets'] = []; // every secret seen in this section, to check none reaches the log
+// Settings for store STORE_B and an API that answers the list with $list; POST/PUT are captured.
+function reg_setup(string $prov, $list, $write = null, ?array $record = null) {
+    reset_state();
+    $GLOBALS['opts']['plugR_settings'] = ['payment_provider' => $prov, 'coinsnap_api_key' => 'csk_KEY', 'coinsnap_store_id' => 'STORE_B', 'btcpay_host' => 'https://btc.test', 'btcpay_api_key' => 'btk_KEY', 'btcpay_store_id' => 'STORE_B', 'log_level' => 'debug'];
+    if (null !== $record) { $GLOBALS['opts']['plugR_webhook'] = [$prov => $record]; $GLOBALS['reg_secrets'][] = $record['secret']; }
+    $GLOBALS['sent'] = [];
+    $write = $write ?? resp(200, ['id' => 'NEW1', 'url' => 'x']);
+    $capture = function ($url, $args) use ($write) {
+        $b = json_decode($args['body'] ?? 'null', true);
+        $GLOBALS['sent'][] = ['method' => $args['method'], 'url' => $url, 'body' => $b];
+        if (is_array($b) && isset($b['secret'])) { $GLOBALS['reg_secrets'][] = $b['secret']; }
+        return is_callable($write) ? $write($url, $args) : $write;
+    };
+    $GLOBALS['http'] = array_merge(null === $list ? [] : [['GET ', $list]], [['POST ', $capture], ['PUT ', $capture], ['DELETE ', resp(200, [])]]);
+}
+// Logged requests that start with METHOD, optionally containing $part.
+function reqs(string $method, string $part = ''): int {
+    return count(array_filter($GLOBALS['http_log'], function ($e) use ($method, $part) { return strpos($e, $method . ' ') === 0 && ('' === $part || strpos($e, $part) !== false); }));
+}
+// Keeps what was logged so far for the final secret check, then empties the log.
+function reg_clear_logs() { $GLOBALS['reg_log'] = ($GLOBALS['reg_log'] ?? '') . log_text($GLOBALS['R']); clear_logs($GLOBALS['R']); }
+function rec(string $prov) { return $GLOBALS['opts']['plugR_webhook'][$prov] ?? null; }
+function sent_body() { return $GLOBALS['sent'][0]['body'] ?? []; }
+function is_secret($s): bool { return is_string($s) && 1 === preg_match('/^[0-9a-f]{64}$/', $s); }
+$empty_list = ['coinsnap' => resp(400, ['message' => 'No webhooks found.']), 'btcpay' => resp(200, [])];
+$ev_default = ['coinsnap' => ['New', 'Expired', 'Settled', 'Processing'], 'btcpay' => ['InvoiceNew', 'InvoiceExpired', 'InvoiceSettled', 'InvoiceProcessing']];
+$ev_settled = ['coinsnap' => ['Settled'], 'btcpay' => ['InvoiceSettled']];
+function sent_events(string $prov) { $b = sent_body(); return $prov === 'btcpay' ? ($b['authorizedEvents']['specificEvents'] ?? null) : ($b['events'] ?? null); }
+
+t('reg PluginInstance default webhook_events', ['New', 'Expired', 'Settled', 'Processing'] === (new PluginInstance([]))->get('webhook_events'));
+reset_state();
+t('reg url() is rest_url of the namespace', 'https://shop.example.test/wp-json/plugR/v1/webhook/coinsnap' === Registrar::url($R, 'coinsnap'));
+$GLOBALS['opts']['plugR_settings'] = ['ngrok_url' => 'https://tun.ngrok.test/'];
+t('reg url() with the ngrok_url override', 'https://tun.ngrok.test/wp-json/plugR/v1/webhook/btcpay' === Registrar::url($R, 'btcpay'));
+
+// No settings: nothing is asked.
+reset_state();
+$r = Registrar::ensure($R);
+t('reg no settings: not configured', false === $r['ok'] && false === $r['changed'] && 'not configured' === $r['reason']);
+t('reg no settings: no HTTP call', [] === $GLOBALS['http_log']);
+t('reg no settings: last_error', 'not configured' === Registrar::last_error($R) && 'not configured' === ($GLOBALS['trans']['plugR_webhook_error'] ?? null));
+$GLOBALS['opts']['plugR_settings'] = ['payment_provider' => 'btcpay', 'btcpay_api_key' => 'k', 'btcpay_store_id' => 's'];
+t('reg btcpay without host: not configured, no HTTP call', 'not configured' === Registrar::ensure($R)['reason'] && [] === $GLOBALS['http_log']);
+
+foreach (['coinsnap', 'btcpay'] as $prov) {
+    $url = Registrar::url($R, $prov);
+
+    // A store without webhooks (Coinsnap 400 "No webhooks found.", BTCPay 200 []): one POST, record saved.
+    reg_setup($prov, $empty_list[$prov]);
+    $r = Registrar::ensure($R);
+    $w = rec($prov);
+    t("reg $prov empty store: ok, changed", true === $r['ok'] && true === $r['changed'] && '' === $r['reason']);
+    t("reg $prov empty store: one POST to the store's webhooks", 1 === reqs('POST') && 1 === reqs('POST', '/stores/STORE_B/webhooks') && 0 === reqs('PUT') && 0 === reqs('DELETE'));
+    t("reg $prov empty store: record id from the reply", 'NEW1' === ($w['id'] ?? null));
+    t("reg $prov empty store: record secret is 64 hex", is_secret($w['secret'] ?? null));
+    t("reg $prov empty store: secret sent in the body", ($w['secret'] ?? '') === (sent_body()['secret'] ?? null));
+    t("reg $prov empty store: record url === url()", $url === ($w['url'] ?? null) && $url === (sent_body()['url'] ?? null));
+    t("reg $prov empty store: record store_id", 'STORE_B' === ($w['store_id'] ?? null));
+    t("reg $prov empty store: default events", $ev_default[$prov] === sent_events($prov));
+    t("reg $prov empty store: option not autoloaded", false === ($GLOBALS['autoload']['plugR_webhook'] ?? null));
+    t("reg $prov empty store: is_connected", Registrar::is_connected($R));
+    t("reg $prov empty store: last_error empty", '' === Registrar::last_error($R) && !isset($GLOBALS['trans']['plugR_webhook_error']));
+
+    // The plugin's own event list.
+    reg_setup($prov, $empty_list[$prov]);
+    Registrar::ensure($RS);
+    t("reg $prov webhook_events ['Settled'] sent", $ev_settled[$prov] === sent_events($prov));
+
+    // Our webhook exists and the record matches: nothing is changed.
+    $old = ['id' => 'W1', 'secret' => str_repeat('a1', 32), 'url' => $url, 'store_id' => 'STORE_B'];
+    reg_setup($prov, resp(200, [['id' => 'W0', 'url' => 'https://other.test/hook'], ['id' => 'W1', 'url' => $url]]), null, $old);
+    $r = Registrar::ensure($R);
+    t("reg $prov record matches: ok, not changed", true === $r['ok'] && false === $r['changed'] && '' === $r['reason']);
+    t("reg $prov record matches: no PUT, no POST, no DELETE", 0 === reqs('PUT') && 0 === reqs('POST') && 0 === reqs('DELETE') && 1 === reqs('GET'));
+    t("reg $prov record matches: record unchanged", $old === rec($prov));
+
+    // Same, forced: one PUT with a new secret.
+    reg_setup($prov, resp(200, [['id' => 'W1', 'url' => $url]]), resp(200, ['id' => 'W1', 'url' => $url]), $old);
+    $r = Registrar::ensure($R, true);
+    t("reg $prov force: ok, changed", true === $r['ok'] && true === $r['changed']);
+    t("reg $prov force: one PUT to W1, no POST", 1 === reqs('PUT') && 1 === reqs('PUT', '/stores/STORE_B/webhooks/W1') && 0 === reqs('POST') && 0 === reqs('DELETE'));
+    t("reg $prov force: new secret saved", is_secret(rec($prov)['secret'] ?? null) && $old['secret'] !== rec($prov)['secret'] && rec($prov)['secret'] === (sent_body()['secret'] ?? null));
+
+    // Our webhook exists, but no record or a record with another id: PUT to that webhook.
+    // A record with the same id but for another store (or for no store, written before store_id) does not match either.
+    foreach (['no record' => null, 'record with another id' => ['id' => 'W0', 'secret' => str_repeat('b2', 32), 'url' => $url, 'store_id' => 'STORE_B'], 'record without secret' => ['id' => 'W1', 'secret' => '', 'url' => $url, 'store_id' => 'STORE_B'], 'record of another store' => ['id' => 'W1', 'secret' => str_repeat('b3', 32), 'url' => $url, 'store_id' => 'STORE_A'], 'record without store_id' => ['id' => 'W1', 'secret' => str_repeat('b4', 32)]] as $label => $record) {
+        reg_setup($prov, resp(200, [['id' => 'W1', 'url' => $url]]), resp(200, ['id' => 'W1', 'url' => $url]), $record);
+        $r = Registrar::ensure($R);
+        $w = rec($prov);
+        t("reg $prov our URL, $label: ok, changed", true === $r['ok'] && true === $r['changed']);
+        t("reg $prov our URL, $label: one PUT to W1, no POST, no DELETE", 1 === reqs('PUT') && 1 === reqs('PUT', '/webhooks/W1') && 0 === reqs('POST') && 0 === reqs('DELETE'));
+        t("reg $prov our URL, $label: record saved", 'W1' === ($w['id'] ?? null) && 'STORE_B' === ($w['store_id'] ?? null) && $url === ($w['url'] ?? null) && is_secret($w['secret'] ?? null) && $w['secret'] === (sent_body()['secret'] ?? null));
+    }
+
+    // Only another plugin's webhook (other namespace, or a URL that merely contains ours): POST, never touch theirs.
+    $others = [['id' => 'OTHER', 'url' => 'https://shop.example.test/wp-json/plugO/v1/webhook/' . $prov], ['id' => 'OTHER2', 'url' => 'https://evil.test/?u=' . $url]];
+    reg_setup($prov, resp(200, $others), null, ['id' => 'OTHER', 'secret' => str_repeat('c3', 32), 'url' => $url, 'store_id' => 'STORE_B']);
+    $r = Registrar::ensure($R);
+    t("reg $prov other plugin's webhook: ok, one POST", true === $r['ok'] && 1 === reqs('POST'));
+    t("reg $prov other plugin's webhook: no PUT/DELETE to it", 0 === reqs('PUT') && 0 === reqs('DELETE') && 0 === reqs('PUT', 'OTHER') && 0 === reqs('DELETE', 'OTHER'));
+    t("reg $prov other plugin's webhook: record is ours", 'NEW1' === (rec($prov)['id'] ?? null));
+
+    // The list can't be read: nothing is created or changed.
+    $old = ['id' => 'W1', 'secret' => str_repeat('d4', 32), 'url' => $url, 'store_id' => 'STORE_B'];
+    $bad = ['401' => resp(401, ['message' => 'Unauthorized']), '403' => resp(403, ['message' => 'Forbidden']), '429' => resp(429, ['message' => 'Too many requests']), '500' => resp(500, ['message' => 'boom']), 'WP_Error' => null, '400 other text' => resp(400, ['message' => 'Store not found']), '200 object {}' => resp(200, '{}'), '200 not json' => resp(200, 'not json')];
+    if ($prov === 'btcpay') { $bad['400 No webhooks found. (not a BTCPay reply)'] = resp(400, ['message' => 'No webhooks found.']); }
+    foreach ($bad as $label => $answer) {
+        reg_setup($prov, $answer, null, $old);
+        $r = Registrar::ensure($R, true);
+        t("reg $prov list $label: ok false, API unavailable", false === $r['ok'] && false === $r['changed'] && 'API unavailable' === $r['reason']);
+        t("reg $prov list $label: no POST, no PUT, no DELETE", 1 === reqs('GET') && 0 === reqs('POST') && 0 === reqs('PUT') && 0 === reqs('DELETE'));
+        t("reg $prov list $label: old record unchanged", $old === rec($prov));
+    }
+    t("reg $prov list failure: last_error", 'API unavailable' === Registrar::last_error($R));
+
+    // The provider refuses the webhook: its message reaches the admin, the record stays.
+    reg_setup($prov, $empty_list[$prov], resp(400, ['message' => 'Webhook limit reached']), $old);
+    $r = Registrar::ensure($R);
+    t("reg $prov POST refused: ok false, the provider's message", false === $r['ok'] && false === $r['changed'] && 'Webhook limit reached' === $r['reason']);
+    t("reg $prov POST refused: last_error returns it", 'Webhook limit reached' === Registrar::last_error($R));
+    t("reg $prov POST refused: record unchanged", $old === rec($prov) && 1 === reqs('POST'));
+    $GLOBALS['http'] = [['GET ', $empty_list[$prov]], ['POST ', resp(200, ['id' => 'NEW2'])]];
+    t("reg $prov success after a refusal clears last_error", true === Registrar::ensure($R)['ok'] && '' === Registrar::last_error($R));
+    reg_setup($prov, $empty_list[$prov], resp(403, ['message' => '<b>Store</b> limit ' . str_repeat('x', 400)]));
+    $r = Registrar::ensure($R);
+    t("reg $prov refusal message: plain text, at most 300 characters", 300 === strlen($r['reason']) && 0 === strpos($r['reason'], 'Store limit x'));
+    reg_setup($prov, $empty_list[$prov], resp(422, [['path' => 'url', 'message' => 'Webhook URL must be a valid HTTPS URL.']]));
+    t("reg $prov BTCPay-style validation error message", 'Webhook URL must be a valid HTTPS URL.' === Registrar::ensure($R)['reason']);
+    reg_setup($prov, $empty_list[$prov], resp(400, ''));
+    t("reg $prov refusal without a message: refused", 'refused' === Registrar::ensure($R)['reason'] && null === rec($prov));
+    reg_setup($prov, $empty_list[$prov], function () { return new WP_Error('http', 'timeout'); });
+    t("reg $prov POST network error: API unavailable", 'API unavailable' === Registrar::ensure($R)['reason'] && null === rec($prov));
+    reg_setup($prov, $empty_list[$prov], function ($u, $a) { return resp(400, ['message' => 'bad body ' . $a['body']]); });
+    $r = Registrar::ensure($R);
+    t("reg $prov a refusal that echoes the secret is not shown", false === $r['ok'] && false === strpos($r['reason'], (string) (sent_body()['secret'] ?? 'x')) && false === strpos(Registrar::last_error($R), (string) (sent_body()['secret'] ?? 'x')));
+    reg_setup($prov, resp(200, [['id' => 'W1', 'url' => $url]]), resp(400, ['message' => "Webhook doesn't exist"]), $old);
+    $r = Registrar::ensure($R, true);
+    t("reg $prov PUT refused: message, record unchanged", "Webhook doesn't exist" === $r['reason'] && $old === rec($prov) && 1 === reqs('PUT'));
+
+    // Which secret is kept: the reply's when it carries one, else the one sent.
+    $theirs = str_repeat('abc0', 16);
+    $GLOBALS['reg_secrets'][] = $theirs;
+    reg_setup($prov, $empty_list[$prov], resp(200, ['id' => 'NEW3', 'url' => $url, 'secret' => $theirs]));
+    Registrar::ensure($R);
+    t("reg $prov POST reply with a secret: record keeps the reply's", $theirs === (rec($prov)['secret'] ?? null) && $theirs !== (sent_body()['secret'] ?? null));
+    reg_setup($prov, $empty_list[$prov], resp(200, ['id' => 'NEW3', 'url' => $url]));
+    Registrar::ensure($R);
+    t("reg $prov POST reply without a secret: record keeps the one sent", is_secret(rec($prov)['secret'] ?? null) && rec($prov)['secret'] === (sent_body()['secret'] ?? null));
+    reg_setup($prov, $empty_list[$prov], resp(200, ['url' => $url]));
+    $r = Registrar::ensure($R);
+    t("reg $prov POST reply without an id: not ok, nothing saved", false === $r['ok'] && null === rec($prov));
+
+    // A secret saved for store A while the settings now name store B (review focus 1).
+    $sig_ok = function (string $secret, string $prov) use ($body) {
+        return $prov === 'btcpay' ? ['BTCPay-Sig' => 'sha256=' . hash_hmac('sha256', $body, $secret)] : ['X-Coinsnap-Signature' => csig($secret, $body, time())];
+    };
+    $secA = str_repeat('e5', 32);
+    reg_setup($prov, $empty_list[$prov], null, ['id' => 'WA', 'secret' => $secA, 'url' => $url, 'store_id' => 'STORE_A']);
+    reg_clear_logs();
+    t("reg $prov secret of store A, settings store B: not connected", false === Registrar::is_connected($R));
+    t("reg $prov secret of store A: check_request refuses a correctly signed body", false === WebhookHelper::check_request($R, $prov, new FakeRequest($body, $sig_ok($secA, $prov))));
+    t("reg $prov secret of store A: logged as secret for another store", strpos(log_text($R), 'SECURITY webhook reason=secret for another store') !== false);
+    reg_clear_logs(); $GLOBALS['trans'] = [];
+    $prov === 'btcpay' ? WebhookHelper::verify_btcpay_signature($R) : WebhookHelper::verify_coinsnap_signature($R);
+    t("reg $prov secret of store A: verify_{$prov}_signature logs secret for another store", strpos(log_text($R), 'reason=secret for another store') !== false);
+    $GLOBALS['http_log'] = [];
+    $r = Registrar::ensure($R);
+    $w = rec($prov);
+    t("reg $prov then ensure(): registered for store B", true === $r['ok'] && 1 === reqs('POST', '/stores/STORE_B/webhooks') + reqs('PUT', '/stores/STORE_B/webhooks'));
+    t("reg $prov then ensure(): no request to store A", 0 === count(array_filter($GLOBALS['http_log'], function ($e) { return strpos($e, 'STORE_A') !== false; })));
+    t("reg $prov then ensure(): record store_id B, new secret", 'STORE_B' === ($w['store_id'] ?? null) && $secA !== ($w['secret'] ?? $secA));
+    t("reg $prov then ensure(): connected, the new secret is accepted", Registrar::is_connected($R) && WebhookHelper::check_request($R, $prov, new FakeRequest($body, $sig_ok($w['secret'], $prov))));
+
+    // A record written by a plugin before store_id existed keeps working.
+    $secOld = str_repeat('f6', 32);
+    reg_setup($prov, null, null, ['id' => 'WO', 'secret' => $secOld]);
+    t("reg $prov record without store_id: connected", true === Registrar::is_connected($R));
+    t("reg $prov record without store_id: check_request accepts a correctly signed body", true === WebhookHelper::check_request($R, $prov, new FakeRequest($body, $sig_ok($secOld, $prov))));
+    t("reg $prov record without store_id: a wrong signature is still refused", false === WebhookHelper::check_request($R, $prov, new FakeRequest($body, $sig_ok('nope', $prov))));
+    reg_setup($prov, null);
+    t("reg $prov no record: not connected", false === Registrar::is_connected($R));
+}
+// The other provider's record does not count for the chosen one.
+reg_setup('btcpay', null);
+$GLOBALS['opts']['plugR_webhook'] = ['coinsnap' => ['id' => 'W1', 'secret' => str_repeat('a1', 32), 'store_id' => 'STORE_B']];
+t('reg is_connected looks at the chosen provider only', false === Registrar::is_connected($R));
+
+// The secret never reaches the log (which is written at debug level here).
+reg_setup('coinsnap', resp(500, 'down'));
+Registrar::ensure($R);
+$rl = ($GLOBALS['reg_log'] ?? '') . log_text($R);
+t('reg log is written', strpos($rl, 'webhook') !== false);
+$leaks = array_filter(array_unique($GLOBALS['reg_secrets']), function ($s) use ($rl) { return is_string($s) && '' !== $s && strpos($rl, $s) !== false; });
+t('reg no secret in the log (' . count(array_unique($GLOBALS['reg_secrets'])) . ' secrets checked)', [] === $leaks && count($GLOBALS['reg_secrets']) > 20);
 
 echo "\n$pass passed, $fail failed (PHP " . PHP_VERSION . ")\n";
 exit($fail ? 1 : 0);

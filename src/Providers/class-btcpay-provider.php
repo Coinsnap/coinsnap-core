@@ -12,6 +12,7 @@ namespace CoinsnapCore\Providers;
 use CoinsnapCore\PluginInstance;
 use CoinsnapCore\Interfaces\PaymentProviderInterface;
 use CoinsnapCore\CoinsnapConstants;
+use CoinsnapCore\Webhook\Registrar;
 
 if ( ! defined( 'ABSPATH' ) ) {
 	exit;
@@ -151,19 +152,9 @@ class BTCPayProvider implements PaymentProviderInterface {
 				return true; // Not a readable list (401, 403, 429, any 4xx): unknown, not missing. BTCPay answers 200 [] for no webhooks.
 			}
 
-			$body          = (string) wp_remote_retrieve_body( $res );
-			$storeWebhooks = json_decode( $body, true );
-			// A readable list: a JSON array (`{}` decodes to an empty array too, but is an object), every element an array with string id and url.
-			$readable = is_array( $storeWebhooks ) && '[' === substr( ltrim( $body ), 0, 1 );
-			if ( $readable ) {
-				foreach ( $storeWebhooks as $item ) {
-					if ( ! is_array( $item ) || ! isset( $item['id'], $item['url'] ) || ! is_string( $item['id'] ) || ! is_string( $item['url'] ) ) {
-						$readable = false;
-						break;
-					}
-				}
-			}
-			if ( $readable ) {
+			// A readable list: a JSON array (not `{}`), every element an array with string id and url.
+			$storeWebhooks = Registrar::readable_list( (string) wp_remote_retrieve_body( $res ) );
+			if ( null !== $storeWebhooks ) {
 
 				// Registered webhooks analysis.
 				foreach ( $storeWebhooks as $webhook ) {

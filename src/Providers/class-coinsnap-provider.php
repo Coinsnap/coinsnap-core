@@ -12,6 +12,7 @@ namespace CoinsnapCore\Providers;
 use CoinsnapCore\PluginInstance;
 use CoinsnapCore\Interfaces\PaymentProviderInterface;
 use CoinsnapCore\CoinsnapConstants;
+use CoinsnapCore\Webhook\Registrar;
 
 if ( ! defined( 'ABSPATH' ) ) {
 	exit;
@@ -154,28 +155,19 @@ class CoinsnapProvider implements PaymentProviderInterface {
 			return true; // Unknown, not missing: keep the stored webhook and secret.
 		}
 
-		$body          = (string) wp_remote_retrieve_body( $res );
-		$storeWebhooks = json_decode( $body, true );
+		$body = (string) wp_remote_retrieve_body( $res );
 
 		// Guide 6.15: Coinsnap's reply for a store without webhooks is exactly 400 {"message":"No webhooks found."}.
-		if ( 400 === $code && is_array( $storeWebhooks ) && isset( $storeWebhooks['message'] ) && 'No webhooks found.' === $storeWebhooks['message'] ) {
+		if ( Registrar::is_no_webhooks_reply( $code, $body ) ) {
 			return false;
 		}
 		if ( $code < 200 || $code >= 300 ) {
 			return true; // Not a readable list (401, 403, 429, other 4xx): unknown, not missing.
 		}
 
-		// A readable list: a JSON array (`{}` decodes to an empty array too, but is an object), every element an array with string id and url.
-		$readable = is_array( $storeWebhooks ) && '[' === substr( ltrim( $body ), 0, 1 );
-		if ( $readable ) {
-			foreach ( $storeWebhooks as $item ) {
-				if ( ! is_array( $item ) || ! isset( $item['id'], $item['url'] ) || ! is_string( $item['id'] ) || ! is_string( $item['url'] ) ) {
-					$readable = false;
-					break;
-				}
-			}
-		}
-		if ( $readable ) {
+		// A readable list: a JSON array (not `{}`), every element an array with string id and url.
+		$storeWebhooks = Registrar::readable_list( $body );
+		if ( null !== $storeWebhooks ) {
 
 			// Registered webhooks analysis.
 			foreach ( $storeWebhooks as $webhook ) {

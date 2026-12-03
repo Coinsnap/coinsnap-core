@@ -13,7 +13,7 @@ define('EP_ROOT', 64);
 // ---------- WP stubs ----------
 $GLOBALS['opts'] = []; $GLOBALS['trans'] = []; $GLOBALS['http'] = []; $GLOBALS['http_log'] = []; $GLOBALS['doing_wrong'] = 0;
 function get_option($k, $d = false) { return array_key_exists($k, $GLOBALS['opts']) ? $GLOBALS['opts'][$k] : $d; }
-function update_option($k, $v, $a = null) { $GLOBALS['opts'][$k] = $v; return true; }
+function update_option($k, $v, $a = null) { $GLOBALS['opts'][$k] = $v; $GLOBALS['autoload'][$k] = $a; return true; }
 function delete_option($k) { unset($GLOBALS['opts'][$k]); return true; }
 function get_transient($k) { return $GLOBALS['trans'][$k] ?? false; }
 function set_transient($k, $v, $e = 0) { $GLOBALS['trans'][$k] = $v; return true; }
@@ -25,6 +25,7 @@ function __($s, $d = null) { return $s; }
 function esc_html__($s, $d = null) { return $s; }
 function get_home_url() { return 'https://shop.example.test'; }
 function home_url($p = '') { return 'https://shop.example.test/' . ltrim($p, '/'); }
+function rest_url($p = '') { return home_url('wp-json/' . ltrim($p, '/')); }
 function wp_json_encode($v) { return json_encode($v); }
 function sanitize_text_field($s) { return trim(strip_tags((string) $s)); }
 function sanitize_url($s) { return trim((string) $s); }
