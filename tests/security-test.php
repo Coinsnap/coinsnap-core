@@ -1278,6 +1278,14 @@ t('fx3 stored with slash, sent without: no request, key kept', [] === $GLOBALS['
 ss_setup(); key_answer(resp(500, 'x'), resp(500, 'x'));
 SettingsPage::sanitize_for($A, ['btcpay_api_key' => 'btk_OLDKEY', 'btcpay_host' => 'https://btc.test/x']);
 t('fx3 a different path is a different host: checked', 1 === count($GLOBALS['http_log']));
+// Fix round 2: the same host written differently keeps the key, with an empty key field or none at all.
+foreach (['https://btc.test/', 'HTTPS://BTC.TEST', ' https://btc.test '] as $h) {
+    foreach (['empty key field' => ['btcpay_api_key' => '', 'btcpay_host' => $h], 'no key field' => ['btcpay_host' => $h]] as $name => $in) {
+        ss_setup(); key_answer(resp(500, 'x'));
+        $s = SettingsPage::sanitize_for($A, $in);
+        t("fx3 $name, host '$h': key kept, no request, no error", 'btk_OLDKEY' === $s['btcpay_api_key'] && 'STORE_B' === $s['btcpay_store_id'] && [] === $GLOBALS['http_log'] && [] === errs());
+    }
+}
 // Empty key field + changed host: as before this round (6.14): host B saved, the stored key dropped, nothing asked.
 ss_setup(); key_answer(resp(500, 'x'));
 $s = SettingsPage::sanitize_for($A, ['btcpay_api_key' => '', 'btcpay_host' => $B_]);

@@ -100,6 +100,10 @@ class SettingsPage {
 	/**
 	 * Update settings for a plugin instance.
 	 *
+	 * In an admin request the option's sanitize callback (sanitize_for()) runs on the merged values: called with a
+	 * changed btcpay_host while the stored BTCPay key stays, that key is sent to the new host to be checked before
+	 * it is saved. Callers that must not send it there should clear btcpay_api_key in $data themselves.
+	 *
 	 * @param PluginInstance $inst Plugin instance.
 	 * @param array          $data New data to merge.
 	 */
@@ -311,7 +315,8 @@ class SettingsPage {
 	}
 
 	/**
-	 * Empty key fields keep the stored keys; a BTCPay key is never kept for a different server.
+	 * Empty key fields keep the stored keys; a BTCPay key is never kept for a different server
+	 * (hosts compared with same_host_form()).
 	 */
 	private static function keep_stored_keys( PluginInstance $inst, array $input, array $sanitized ): array {
 		$old = self::get_settings_for( $inst );
@@ -320,7 +325,7 @@ class SettingsPage {
 		}
 		if ( array_key_exists( 'btcpay_api_key', $input ) && '' === trim( (string) $input['btcpay_api_key'] ) ) {
 			$new_host = isset( $input['btcpay_host'] ) ? sanitize_url( (string) $input['btcpay_host'] ) : (string) ( $old['btcpay_host'] ?? '' );
-			$sanitized['btcpay_api_key'] = ( $new_host === (string) ( $old['btcpay_host'] ?? '' ) ) ? (string) ( $old['btcpay_api_key'] ?? '' ) : '';
+			$sanitized['btcpay_api_key'] = ( self::same_host_form( $new_host ) === self::same_host_form( (string) ( $old['btcpay_host'] ?? '' ) ) ) ? (string) ( $old['btcpay_api_key'] ?? '' ) : '';
 		}
 		return $sanitized;
 	}
