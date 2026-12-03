@@ -395,20 +395,54 @@ class SettingsPage {
 	}
 
 	/**
-	 * A BTCPay key typed or pasted into the form is saved only if BTCPay says it has exactly the rights a key
-	 * from the "Connect" wizard has (BTCPayAuthorizer::acceptable_key_store()), for the store in the settings;
-	 * with no store set, the key's store is taken. Otherwise the stored key stays (not for a new server) and a
-	 * settings error is added. Runs only for a non-empty key that differs from the stored one.
+	 * BTCPay's answers to key checks in this request, by normalised host and key hash (never the key), so
+	 * WordPress's double sanitize on the first save asks BTCPay once.
+	 *
+	 * @var array<string, array|null>
+	 */
+	private static $key_checks = array();
+
+	/**
+	 * A BTCPay server URL for comparison: trimmed, scheme and host lower-case, one trailing slash dropped.
+	 */
+	private static function same_host_form( string $url ): string {
+		$url = trim( $url );
+		if ( preg_match( '#^([a-z][a-z0-9+.\-]*://)([^/?\#]*)(.*)$#is', $url, $m ) ) {
+			$url = strtolower( $m[1] . $m[2] ) . $m[3];
+		}
+		return ( '/' === substr( $url, -1 ) ) ? substr( $url, 0, -1 ) : $url;
+	}
+
+	/**
+	 * A BTCPay key is stored only together with a host that BTCPay at that host confirmed it for: BTCPay must
+	 * say the key has exactly the rights a key from the "Connect" wizard has (BTCPayAuthorizer::acceptable_key_store()),
+	 * for the store in the settings; with no store set, the key's store is taken. Checked whenever a non-empty key
+	 * would be stored and it differs from the stored key or the host differs from the stored host. When refused or
+	 * BTCPay can't be reached, btcpay_host, btcpay_store_id and btcpay_api_key all keep their stored values and a
+	 * settings error is added; the form's other fields are still saved. With no key field in the form and a new
+	 * host, the stored key is dropped (as for an empty key field) and never sent to the new host.
 	 */
 	private static function check_btcpay_key( PluginInstance $inst, array $input, array $sanitized ): array {
-		$old     = self::get_settings_for( $inst );
-		$old_key = (string) $old['btcpay_api_key'];
-		$key     = (string) ( $sanitized['btcpay_api_key'] ?? '' );
-		if ( ! array_key_exists( 'btcpay_api_key', $input ) || '' === $key || $key === $old_key ) {
+		$old          = self::get_settings_for( $inst );
+		$old_key      = (string) $old['btcpay_api_key'];
+		$host         = (string) ( $sanitized['btcpay_host'] ?? $old['btcpay_host'] );
+		$host_changed = self::same_host_form( $host ) !== self::same_host_form( (string) $old['btcpay_host'] );
+		if ( ! array_key_exists( 'btcpay_api_key', $input ) ) {
+			if ( $host_changed ) {
+				$sanitized['btcpay_api_key'] = '';
+			}
 			return $sanitized;
 		}
-		$host        = (string) ( $sanitized['btcpay_host'] ?? $old['btcpay_host'] );
-		$permissions = \CoinsnapCore\Auth\BTCPayAuthorizer::key_permissions( $host, $key );
+		$key = (string) ( $sanitized['btcpay_api_key'] ?? '' );
+		if ( '' === $key || ( $key === $old_key && ! $host_changed ) ) {
+			return $sanitized;
+		}
+
+		$memo = self::same_host_form( $host ) . '|' . hash( 'sha256', $key );
+		if ( ! array_key_exists( $memo, self::$key_checks ) ) {
+			self::$key_checks[ $memo ] = \CoinsnapCore\Auth\BTCPayAuthorizer::key_permissions( $host, $key );
+		}
+		$permissions = self::$key_checks[ $memo ];
 		$store       = null !== $permissions ? \CoinsnapCore\Auth\BTCPayAuthorizer::acceptable_key_store( $permissions ) : '';
 		$wanted      = (string) ( $sanitized['btcpay_store_id'] ?? $old['btcpay_store_id'] );
 		if ( '' !== $store && ( '' === $wanted || $store === $wanted ) ) {
@@ -416,7 +450,8 @@ class SettingsPage {
 			return $sanitized;
 		}
 
-		$sanitized['btcpay_api_key'] = ( $host === (string) $old['btcpay_host'] ) ? $old_key : '';
+		// The BTCPay connection stays as it was: the stored values are kept by the merge in sanitize_for().
+		unset( $sanitized['btcpay_host'], $sanitized['btcpay_store_id'], $sanitized['btcpay_api_key'] );
 		if ( function_exists( 'add_settings_error' ) ) {
 			add_settings_error(
 				$inst->option_key(),

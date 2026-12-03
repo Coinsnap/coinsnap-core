@@ -1135,13 +1135,21 @@ function ss_setup(array $stored = []) {
     reset_state();
     $GLOBALS['settings_errors'] = [];
     $GLOBALS['opts']['plugA_settings'] = array_merge(['payment_provider' => 'btcpay', 'btcpay_host' => 'https://btc.test', 'btcpay_api_key' => 'btk_OLDKEY', 'btcpay_store_id' => 'STORE_B'], $stored);
+    ss_forget();
 }
-// BTCPay answers the key check with $answer; the Authorization header sent is kept.
-function key_answer($answer) {
-    $GLOBALS['key_auth'] = [];
-    $GLOBALS['http'] = [['GET https://btc.test/api/v1/api-keys/current', function ($url, $args) use ($answer) { $GLOBALS['key_auth'][] = $args['headers']['Authorization'] ?? ''; return $answer; }],
-                        ['GET https://new.test/api/v1/api-keys/current', function ($url, $args) use ($answer) { return $answer; }]];
+// A new request: the per-request memo of key checks is empty again.
+function ss_forget() { if (!property_exists(SettingsPage::class, 'key_checks')) { return; } $p = new ReflectionProperty(SettingsPage::class, 'key_checks'); if (PHP_VERSION_ID < 80100) { $p->setAccessible(true); } $p->setValue(null, []); }
+// BTCPay answers the key check with $answer ($answer_new at https://new.test); the Authorization header sent is kept.
+// Every request, to any URL, is kept with its Authorization header in all_auth ("METHOD url|header").
+function key_answer($answer, $answer_new = null) {
+    $GLOBALS['key_auth'] = []; $GLOBALS['new_auth'] = []; $GLOBALS['all_auth'] = [];
+    $answer_new = $answer_new ?? $answer;
+    $GLOBALS['http'] = [['GET https://btc.test/api/v1/api-keys/current', function ($url, $args) use ($answer) { $GLOBALS['all_auth'][] = 'GET ' . $url . '|' . ($args['headers']['Authorization'] ?? ''); $GLOBALS['key_auth'][] = $args['headers']['Authorization'] ?? ''; return $answer; }],
+                        ['GET https://new.test/api/v1/api-keys/current', function ($url, $args) use ($answer_new) { $GLOBALS['all_auth'][] = 'GET ' . $url . '|' . ($args['headers']['Authorization'] ?? ''); $GLOBALS['new_auth'][] = $args['headers']['Authorization'] ?? ''; return $answer_new; }],
+                        ['', function ($url, $args) { $GLOBALS['all_auth'][] = ($args['method'] ?? 'GET') . ' ' . $url . '|' . ($args['headers']['Authorization'] ?? ''); return new WP_Error('http', 'no route'); }]];
 }
+// Whether any request to $host carried $key.
+function sent_to(string $host, string $key): bool { foreach ($GLOBALS['all_auth'] ?? [] as $e) { if (strpos(explode(' ', $e, 2)[1], $host) === 0 && substr($e, -strlen('|token ' . $key)) === '|token ' . $key) { return true; } } return false; }
 function errs(): array { return array_map(function ($e) { return $e[2]; }, $GLOBALS['settings_errors']); }
 
 // Keys the form did not send keep their stored values.
@@ -1218,12 +1226,79 @@ t('ss key: submitted host is asked', 1 === starts('GET https://new.test/api/v1/a
 ss_setup();
 key_answer(resp(500, 'oops'));
 $s = SettingsPage::sanitize_for($A, ['btcpay_api_key' => 'btk_NEWKEY', 'btcpay_host' => 'https://new.test']);
-t('ss key: refused on a new server, old key not kept', '' === $s['btcpay_api_key'] && [$ERR_REACH] === errs());
+t('ss key: refused on a new server, BTCPay settings unchanged', 'btk_OLDKEY' === $s['btcpay_api_key'] && 'https://btc.test' === $s['btcpay_host'] && 'STORE_B' === $s['btcpay_store_id'] && [$ERR_REACH] === errs());
 // No BTCPay server at all: nothing is asked, nothing saved.
 ss_setup(['btcpay_host' => '', 'btcpay_api_key' => '']);
 key_answer(resp(200, ['permissions' => perms('STORE_B')]));
 $s = SettingsPage::sanitize_for($A, ['btcpay_api_key' => 'btk_NEWKEY']);
 t('ss key: no server, not saved', '' === $s['btcpay_api_key'] && [$ERR_REACH] === errs() && [] === $GLOBALS['http_log']);
+
+// Fix round 1: a key is stored only with a host BTCPay at that host confirmed it for; the three BTCPay
+// credentials (host, store, key) change together or not at all.
+$A_ = 'https://btc.test'; $B_ = 'https://new.test';
+$good_B = resp(200, ['permissions' => perms('STORE_B')]);
+$pull_B = resp(200, ['permissions' => perms('STORE_B', ['btcpay.store.cancreatenonapprovedpullpayments:STORE_B'])]);
+function unchanged(array $s): bool { return 'https://btc.test' === $s['btcpay_host'] && 'STORE_B' === $s['btcpay_store_id'] && 'btk_OLDKEY' === $s['btcpay_api_key']; }
+// Stored key K re-submitted with host B, B accepts: saved for B, the check went to B.
+ss_setup(); key_answer(resp(500, 'A must not be asked'), $good_B);
+$s = SettingsPage::sanitize_for($A, ['btcpay_api_key' => 'btk_OLDKEY', 'btcpay_host' => $B_]);
+t('fx1 K+B accepted: host B, key K', $B_ === $s['btcpay_host'] && 'btk_OLDKEY' === $s['btcpay_api_key'] && 'STORE_B' === $s['btcpay_store_id'] && [] === errs());
+t('fx1 K+B accepted: the check went to B with K, nothing to A', ['token btk_OLDKEY'] === $GLOBALS['new_auth'] && 0 === starts('GET https://btc.test'));
+// K with host B, B refuses: everything stays; other fields are saved.
+ss_setup(); key_answer(resp(500, 'x'), $pull_B);
+$s = SettingsPage::sanitize_for($A, ['btcpay_api_key' => 'btk_OLDKEY', 'btcpay_host' => $B_, 'theme' => 'dark']);
+t('fx1 K+B refused: host, store, key unchanged', unchanged($s) && [$ERR_RIGHTS] === errs());
+t('fx1 K+B refused: other fields still saved', 'dark' === $s['theme']);
+t('fx1 K+B refused: only the check itself went to B', 1 === starts('GET https://new.test') && ['token btk_OLDKEY'] === $GLOBALS['new_auth'] && 1 === count($GLOBALS['http_log']));
+// K with host B, B unreachable.
+ss_setup(); key_answer(resp(500, 'x'), new WP_Error('http', 'timeout'));
+$s = SettingsPage::sanitize_for($A, ['btcpay_api_key' => 'btk_OLDKEY', 'btcpay_host' => $B_]);
+t('fx1 K+B unreachable: unchanged, "could not be reached"', unchanged($s) && [$ERR_REACH] === errs());
+// New key N with host B, refused: unchanged, K never sent to B.
+foreach (['refused' => $pull_B, 'unreachable' => resp(503, 'x')] as $name => $answer) {
+    ss_setup(); key_answer(resp(500, 'x'), $answer);
+    $s = SettingsPage::sanitize_for($A, ['btcpay_api_key' => 'btk_NEWKEY', 'btcpay_host' => $B_, 'btcpay_store_id' => 'STORE_B']);
+    t("fx2 N+B $name: host, store, key unchanged", unchanged($s) && 1 === count(errs()));
+    t("fx2 N+B $name: K never sent to B, N only for the check", !sent_to($B_, 'btk_OLDKEY') && ['token btk_NEWKEY'] === $GLOBALS['new_auth']);
+}
+// New store ID with a key for another store: refused, the stored store ID stays.
+ss_setup(); key_answer(resp(200, ['permissions' => perms('STORE_C')]));
+$s = SettingsPage::sanitize_for($A, ['btcpay_api_key' => 'btk_NEWKEY', 'btcpay_store_id' => 'STORE_D']);
+t('fx2 new store + key for another store: refused, store unchanged', unchanged($s) && [$ERR_RIGHTS] === errs());
+// Same key, host differs only by a trailing slash or case: same host, no request, nothing changed.
+foreach (['https://btc.test/', ' HTTPS://BTC.Test/ ', 'https://btc.test'] as $h) {
+    ss_setup(); key_answer(resp(500, 'x'));
+    $s = SettingsPage::sanitize_for($A, ['btcpay_api_key' => 'btk_OLDKEY', 'btcpay_host' => $h]);
+    t("fx3 same key, host '$h': no request", [] === $GLOBALS['http_log'] && [] === errs());
+    t("fx3 same key, host '$h': key and store unchanged", 'btk_OLDKEY' === $s['btcpay_api_key'] && 'STORE_B' === $s['btcpay_store_id']);
+}
+ss_setup(['btcpay_host' => 'https://btc.test/']); key_answer(resp(500, 'x'));
+$s = SettingsPage::sanitize_for($A, ['btcpay_api_key' => 'btk_OLDKEY', 'btcpay_host' => 'https://btc.test']);
+t('fx3 stored with slash, sent without: no request, key kept', [] === $GLOBALS['http_log'] && 'btk_OLDKEY' === $s['btcpay_api_key']);
+ss_setup(); key_answer(resp(500, 'x'), resp(500, 'x'));
+SettingsPage::sanitize_for($A, ['btcpay_api_key' => 'btk_OLDKEY', 'btcpay_host' => 'https://btc.test/x']);
+t('fx3 a different path is a different host: checked', 1 === count($GLOBALS['http_log']));
+// Empty key field + changed host: as before this round (6.14): host B saved, the stored key dropped, nothing asked.
+ss_setup(); key_answer(resp(500, 'x'));
+$s = SettingsPage::sanitize_for($A, ['btcpay_api_key' => '', 'btcpay_host' => $B_]);
+t('fx4 empty key + new host: host B, key dropped, store kept, no request, no error', $B_ === $s['btcpay_host'] && '' === $s['btcpay_api_key'] && 'STORE_B' === $s['btcpay_store_id'] && [] === $GLOBALS['http_log'] && [] === errs());
+// No key field at all + changed host: the stored key is not kept for B and never sent there.
+ss_setup(); key_answer(resp(500, 'x'));
+$s = SettingsPage::sanitize_for($A, ['btcpay_host' => $B_]);
+t('fx4 no key field + new host: key dropped, no request', $B_ === $s['btcpay_host'] && '' === $s['btcpay_api_key'] && [] === $GLOBALS['http_log']);
+// One question per request for the same host and key.
+ss_setup(); key_answer($good_B);
+SettingsPage::sanitize_for($A, ['btcpay_api_key' => 'btk_NEWKEY']);
+$s = SettingsPage::sanitize_for($A, ['btcpay_api_key' => 'btk_NEWKEY']);
+t('fx5 same host and key twice: one GET', 1 === starts($KEY_URL) && 'btk_NEWKEY' === $s['btcpay_api_key']);
+SettingsPage::sanitize_for($A, ['btcpay_api_key' => 'btk_OTHERKEY']);
+t('fx5 a different key: a second GET', 2 === starts($KEY_URL));
+SettingsPage::sanitize_for($A, ['btcpay_api_key' => 'btk_NEWKEY', 'btcpay_host' => 'https://btc.test/']);
+t('fx5 same key, same host written with a slash: still one GET for it', 2 === starts($KEY_URL));
+$memo = [];
+if (property_exists(SettingsPage::class, 'key_checks')) { $p = new ReflectionProperty(SettingsPage::class, 'key_checks'); if (PHP_VERSION_ID < 80100) { $p->setAccessible(true); } $memo = $p->getValue(); }
+t('fx5 memo holds no key', strpos(json_encode($memo) . implode('|', array_keys($memo)), 'btk_') === false && 2 === count($memo));
+ss_forget();
 
 // The check runs only for a new, non-empty BTCPay key.
 foreach (['empty key' => ['btcpay_api_key' => ''], 'same key' => ['btcpay_api_key' => 'btk_OLDKEY'], 'coinsnap key' => ['coinsnap_api_key' => 'csk_NEW'], 'no key field' => ['btcpay_store_id' => 'STORE_B']] as $name => $in) {
