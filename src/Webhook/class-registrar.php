@@ -45,7 +45,9 @@ class Registrar {
 	 * Make sure the provider has this plugin's webhook with a secret the site knows.
 	 *
 	 * Reads the provider's webhook list. When a webhook for url() is there and the saved record names it
-	 * (same id, same store, a secret), nothing changes unless $force. Otherwise that webhook is updated
+	 * (same id, same store, a secret), nothing changes unless $force. A record without store_id (written
+	 * before store_id existed) that names it also matches: the store, and the url if empty, are added to
+	 * the record without any API write, and the secret is kept. Otherwise that webhook is updated
 	 * (PUT), or one is created (POST), with a new secret, and the record is saved. A list that can't be
 	 * read never leads to a create or update. Nothing is ever deleted.
 	 *
@@ -73,6 +75,9 @@ class Registrar {
 		$record   = self::record( $instance, $cfg['provider'] );
 		$existing = self::find( $list, $url, $record );
 		if ( '' !== $existing && ! $force && self::record_matches( $record, $existing, $cfg['store_id'] ) ) {
+			if ( ! isset( $record['store_id'] ) || '' === $record['store_id'] ) {
+				self::bind_old_record( $instance, $cfg, $url, $record );
+			}
 			delete_transient( self::error_key( $instance ) );
 			return array( 'ok' => true, 'changed' => false, 'reason' => '' );
 		}
@@ -186,17 +191,16 @@ class Registrar {
 		if ( is_array( $reply ) && isset( $reply['secret'] ) && is_string( $reply['secret'] ) && '' !== $reply['secret'] ) {
 			$secret = $reply['secret'];
 		}
-		$all = get_option( $instance->webhook_key(), array() );
-		if ( ! is_array( $all ) ) {
-			$all = array();
-		}
-		$all[ $cfg['provider'] ] = array(
-			'id'       => $id,
-			'secret'   => $secret,
-			'url'      => $url,
-			'store_id' => $cfg['store_id'],
+		self::save_record(
+			$instance,
+			$cfg['provider'],
+			array(
+				'id'       => $id,
+				'secret'   => $secret,
+				'url'      => $url,
+				'store_id' => $cfg['store_id'],
+			)
 		);
-		update_option( $instance->webhook_key(), $all, false );
 		delete_transient( self::error_key( $instance ) );
 		self::log( $instance, 'info', ( '' !== $existing ? 'webhook updated' : 'webhook created' ), $answer );
 		return array( 'ok' => true, 'changed' => true, 'reason' => '' );
@@ -304,16 +308,42 @@ class Registrar {
 		return ( is_array( $all ) && isset( $all[ $provider ] ) && is_array( $all[ $provider ] ) ) ? $all[ $provider ] : array();
 	}
 
-	/** The record names this webhook, this store, and holds a secret. */
+	/**
+	 * The record names this webhook and holds a secret, and is for this store or, written before
+	 * store_id existed, for no store.
+	 */
 	private static function record_matches( array $record, string $id, string $store_id ): bool {
-		return isset( $record['id'], $record['secret'], $record['store_id'] )
+		$bound = $record['store_id'] ?? '';
+		return isset( $record['id'], $record['secret'] )
 			&& $record['id'] === $id
-			&& $record['store_id'] === $store_id
+			&& ( '' === $bound || $bound === $store_id )
 			&& is_string( $record['secret'] ) && '' !== $record['secret'];
 	}
 
 	/**
-	 * Create/update body. Events come from the plugin config in Coinsnap's names; BTCPay gets "Invoice<Name>".
+	 * Tie a record written before store_id existed to the store in the settings, without any API call:
+	 * its webhook is listed under our URL and its secret works, so the secret is kept.
+	 */
+	private static function bind_old_record( PluginInstance $instance, array $cfg, string $url, array $record ): void {
+		$record['store_id'] = $cfg['store_id'];
+		if ( ! isset( $record['url'] ) || ! is_string( $record['url'] ) || '' === $record['url'] ) {
+			$record['url'] = $url;
+		}
+		self::save_record( $instance, $cfg['provider'], $record );
+	}
+
+	private static function save_record( PluginInstance $instance, string $provider, array $record ): void {
+		$all = get_option( $instance->webhook_key(), array() );
+		if ( ! is_array( $all ) ) {
+			$all = array();
+		}
+		$all[ $provider ] = $record;
+		update_option( $instance->webhook_key(), $all, false );
+	}
+
+	/**
+	 * Create/update body. Events come from the plugin config in Coinsnap's names; BTCPay gets
+	 * "InvoiceCreated" for "New" and "Invoice<Name>" for the others.
 	 */
 	private static function webhook_body( PluginInstance $instance, string $provider, string $url, string $secret ): array {
 		$events = array_values( array_filter( (array) $instance->get( 'webhook_events', array() ), 'is_string' ) );
@@ -326,7 +356,7 @@ class Registrar {
 					'everything'     => false,
 					'specificEvents' => array_map(
 						function ( string $event ): string {
-							return 'Invoice' . $event;
+							return 'New' === $event ? 'InvoiceCreated' : 'Invoice' . $event;
 						},
 						$events
 					),

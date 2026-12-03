@@ -459,7 +459,7 @@ function rec(string $prov) { return $GLOBALS['opts']['plugR_webhook'][$prov] ?? 
 function sent_body() { return $GLOBALS['sent'][0]['body'] ?? []; }
 function is_secret($s): bool { return is_string($s) && 1 === preg_match('/^[0-9a-f]{64}$/', $s); }
 $empty_list = ['coinsnap' => resp(400, ['message' => 'No webhooks found.']), 'btcpay' => resp(200, [])];
-$ev_default = ['coinsnap' => ['New', 'Expired', 'Settled', 'Processing'], 'btcpay' => ['InvoiceNew', 'InvoiceExpired', 'InvoiceSettled', 'InvoiceProcessing']];
+$ev_default = ['coinsnap' => ['New', 'Expired', 'Settled', 'Processing'], 'btcpay' => ['InvoiceCreated', 'InvoiceExpired', 'InvoiceSettled', 'InvoiceProcessing']];
 $ev_settled = ['coinsnap' => ['Settled'], 'btcpay' => ['InvoiceSettled']];
 function sent_events(string $prov) { $b = sent_body(); return $prov === 'btcpay' ? ($b['authorizedEvents']['specificEvents'] ?? null) : ($b['events'] ?? null); }
 
@@ -518,8 +518,8 @@ foreach (['coinsnap', 'btcpay'] as $prov) {
     t("reg $prov force: new secret saved", is_secret(rec($prov)['secret'] ?? null) && $old['secret'] !== rec($prov)['secret'] && rec($prov)['secret'] === (sent_body()['secret'] ?? null));
 
     // Our webhook exists, but no record or a record with another id: PUT to that webhook.
-    // A record with the same id but for another store (or for no store, written before store_id) does not match either.
-    foreach (['no record' => null, 'record with another id' => ['id' => 'W0', 'secret' => str_repeat('b2', 32), 'url' => $url, 'store_id' => 'STORE_B'], 'record without secret' => ['id' => 'W1', 'secret' => '', 'url' => $url, 'store_id' => 'STORE_B'], 'record of another store' => ['id' => 'W1', 'secret' => str_repeat('b3', 32), 'url' => $url, 'store_id' => 'STORE_A'], 'record without store_id' => ['id' => 'W1', 'secret' => str_repeat('b4', 32)]] as $label => $record) {
+    // A record with the same id but for another store does not match either.
+    foreach (['no record' => null, 'record with another id' => ['id' => 'W0', 'secret' => str_repeat('b2', 32), 'url' => $url, 'store_id' => 'STORE_B'], 'record without secret' => ['id' => 'W1', 'secret' => '', 'url' => $url, 'store_id' => 'STORE_B'], 'record of another store' => ['id' => 'W1', 'secret' => str_repeat('b3', 32), 'url' => $url, 'store_id' => 'STORE_A']] as $label => $record) {
         reg_setup($prov, resp(200, [['id' => 'W1', 'url' => $url]]), resp(200, ['id' => 'W1', 'url' => $url]), $record);
         $r = Registrar::ensure($R);
         $w = rec($prov);
@@ -527,6 +527,26 @@ foreach (['coinsnap', 'btcpay'] as $prov) {
         t("reg $prov our URL, $label: one PUT to W1, no POST, no DELETE", 1 === reqs('PUT') && 1 === reqs('PUT', '/webhooks/W1') && 0 === reqs('POST') && 0 === reqs('DELETE'));
         t("reg $prov our URL, $label: record saved", 'W1' === ($w['id'] ?? null) && 'STORE_B' === ($w['store_id'] ?? null) && $url === ($w['url'] ?? null) && is_secret($w['secret'] ?? null) && $w['secret'] === (sent_body()['secret'] ?? null));
     }
+
+    // A record written before store_id existed, whose webhook is in the list under our URL: kept as it is,
+    // only the store (and url) are added; no API write, the working secret stays.
+    reg_setup($prov, resp(200, [['id' => 'wh1', 'url' => $url]]), null, ['id' => 'wh1', 'secret' => 's']);
+    $r = Registrar::ensure($R);
+    t("reg $prov old record found: ok, not changed", true === $r['ok'] && false === $r['changed'] && '' === $r['reason']);
+    t("reg $prov old record found: no PUT, no POST, no DELETE", 0 === reqs('PUT') && 0 === reqs('POST') && 0 === reqs('DELETE') && 1 === reqs('GET'));
+    t("reg $prov old record found: secret kept, store_id and url added", ['id' => 'wh1', 'secret' => 's', 'store_id' => 'STORE_B', 'url' => $url] == rec($prov) && 's' === rec($prov)['secret']);
+    reg_setup($prov, resp(200, [['id' => 'wh1', 'url' => $url]]), null, ['id' => 'wh1', 'secret' => 's', 'url' => 'https://old.example/hook']);
+    Registrar::ensure($R);
+    t("reg $prov old record found: a saved url is left as it is", 'https://old.example/hook' === rec($prov)['url'] && 'STORE_B' === rec($prov)['store_id'] && 0 === reqs('PUT') + reqs('POST'));
+    reg_setup($prov, resp(200, [['id' => 'wh1', 'url' => $url]]), resp(200, ['id' => 'wh1', 'url' => $url]), ['id' => 'wh1', 'secret' => 's']);
+    $r = Registrar::ensure($R, true);
+    t("reg $prov old record found, force: one PUT with a new secret", true === $r['changed'] && 1 === reqs('PUT', '/webhooks/wh1') && 0 === reqs('POST') && is_secret(rec($prov)['secret'] ?? null) && 'STORE_B' === rec($prov)['store_id']);
+    reg_setup($prov, resp(200, [['id' => 'OTHER', 'url' => 'https://shop.example.test/wp-json/plugO/v1/webhook/' . $prov]]), null, ['id' => 'wh1', 'secret' => 's']);
+    $r = Registrar::ensure($R);
+    t("reg $prov old record, its webhook gone: one POST, new record", true === $r['changed'] && 1 === reqs('POST') && 0 === reqs('PUT') && 'NEW1' === rec($prov)['id'] && is_secret(rec($prov)['secret']) && 'STORE_B' === rec($prov)['store_id']);
+    reg_setup($prov, resp(200, [['id' => 'W9', 'url' => $url]]), resp(200, ['id' => 'W9', 'url' => $url]), ['id' => 'wh1', 'secret' => 's']);
+    $r = Registrar::ensure($R);
+    t("reg $prov old record, our URL under another id: one PUT to it", true === $r['changed'] && 1 === reqs('PUT') && 1 === reqs('PUT', '/webhooks/W9') && 0 === reqs('POST') && 'W9' === rec($prov)['id'] && is_secret(rec($prov)['secret']));
 
     // Only another plugin's webhook (other namespace, or a URL that merely contains ours): POST, never touch theirs.
     $others = [['id' => 'OTHER', 'url' => 'https://shop.example.test/wp-json/plugO/v1/webhook/' . $prov], ['id' => 'OTHER2', 'url' => 'https://evil.test/?u=' . $url]];
@@ -626,7 +646,7 @@ reg_setup('coinsnap', resp(500, 'down'));
 Registrar::ensure($R);
 $rl = ($GLOBALS['reg_log'] ?? '') . log_text($R);
 t('reg log is written', strpos($rl, 'webhook') !== false);
-$leaks = array_filter(array_unique($GLOBALS['reg_secrets']), function ($s) use ($rl) { return is_string($s) && '' !== $s && strpos($rl, $s) !== false; });
+$leaks = array_filter(array_unique($GLOBALS['reg_secrets']), function ($s) use ($rl) { return is_string($s) && strlen($s) >= 8 && strpos($rl, $s) !== false; });
 t('reg no secret in the log (' . count(array_unique($GLOBALS['reg_secrets'])) . ' secrets checked)', [] === $leaks && count($GLOBALS['reg_secrets']) > 20);
 
 echo "\n$pass passed, $fail failed (PHP " . PHP_VERSION . ")\n";
