@@ -85,16 +85,26 @@ class InvoiceCheck {
      * table keeps its records from before the index: their ids are unknown.
      * Another plugin's records are never touched: the key includes the option_key.
      *
+     * A database error (wpdb sets last_error and returns an empty result, it does not throw) is "unknown",
+     * never "no table" or "not unpaid": the run stops there, deletes nothing further, leaves the scan
+     * cursor where it was and writes back only the index work done before the error. The next run retries.
+     *
      * @param PluginInstance $instance Plugin config.
      * @param int            $days     Minimum age in days, at least 1.
      * @return int How many records were deleted.
      */
     public static function purge( PluginInstance $instance, int $days = 90 ): int {
-        $cutoff  = time() - max( 1, $days ) * DAY_IN_SECONDS;
-        $table   = self::table( $instance );
+        $cutoff = time() - max( 1, $days ) * DAY_IN_SECONDS;
+        $table  = self::table( $instance );
+        if ( false === $table ) {
+            return 0;
+        }
         $index   = self::index( $instance );
-        $deleted = self::purge_indexed( $instance, $table, $index, $cutoff );
-        $deleted += self::purge_legacy( $instance, $table, $index, $cutoff );
+        $failed  = false;
+        $deleted = self::purge_indexed( $instance, $table, $index, $cutoff, $failed );
+        if ( ! $failed ) {
+            $deleted += self::purge_legacy( $instance, $table, $index, $cutoff );
+        }
         if ( self::index( $instance ) !== $index ) {
             update_option( self::index_key( $instance ), $index, false );
         }
@@ -104,7 +114,8 @@ class InvoiceCheck {
     /**
      * Delete every amount record of this plugin, its index and its scan cursor, for uninstall.php.
      * Records written before the index existed are found through every row of the payment table; a
-     * plugin without one keeps those.
+     * plugin without one keeps those. When the database reports an error while looking for the table or
+     * reading it, only the indexed records are deleted and the scan cursor is kept, so it is not taken as done.
      *
      * @param PluginInstance $instance Plugin config.
      * @return int How many records were deleted.
@@ -113,8 +124,11 @@ class InvoiceCheck {
         $table   = self::table( $instance );
         $ids     = array_keys( self::index( $instance ) );
         $deleted = 0;
-        if ( null !== $table ) {
-            $ids = array_merge( $ids, self::invoice_ids( $table, '' ) );
+        $walked  = false !== $table;
+        if ( is_string( $table ) ) {
+            $rows   = self::invoice_ids( $table, '' );
+            $walked = null !== $rows;
+            $ids    = array_merge( $ids, $rows ?? array() );
         }
         foreach ( array_unique( array_map( 'strval', $ids ) ) as $invoice_id ) {
             $key = self::record_key( $instance, $invoice_id );
@@ -124,12 +138,17 @@ class InvoiceCheck {
             }
         }
         delete_option( self::index_key( $instance ) );
-        delete_option( self::cursor_key( $instance ) );
+        if ( $walked ) {
+            delete_option( self::cursor_key( $instance ) );
+        }
         return $deleted;
     }
 
-    /** The oldest INDEX_BATCH index entries older than $cutoff; $index loses the entries deleted. */
-    private static function purge_indexed( PluginInstance $instance, ?string $table, array &$index, int $cutoff ): int {
+    /**
+     * The oldest INDEX_BATCH index entries older than $cutoff, STATUS_CHUNK at a time; $index loses the
+     * entries deleted. A status lookup that fails sets $failed and ends the run before that chunk.
+     */
+    private static function purge_indexed( PluginInstance $instance, ?string $table, array &$index, int $cutoff, bool &$failed ): int {
         $old = array_filter(
             $index,
             function ( $t ) use ( $cutoff ) {
@@ -138,28 +157,34 @@ class InvoiceCheck {
         );
         asort( $old );
         $ids       = array_map( 'strval', array_keys( array_slice( $old, 0, self::INDEX_BATCH, true ) ) );
-        $open      = null === $table ? array() : self::unpaid_among( $table, $ids );
         $keep_open = time() - self::UNPAID_KEEP_DAYS * DAY_IN_SECONDS;
         $deleted   = 0;
-        foreach ( $ids as $invoice_id ) {
-            $record = get_option( self::record_key( $instance, $invoice_id ) );
-            if ( ! is_array( $record ) ) {
+        foreach ( array_chunk( $ids, self::STATUS_CHUNK ) as $chunk ) {
+            $open = null === $table ? array() : self::unpaid_among( $table, $chunk );
+            if ( null === $open ) {
+                $failed = true; // Unknown which are unpaid: none of this chunk or later is deleted.
+                break;
+            }
+            foreach ( $chunk as $invoice_id ) {
+                $record = get_option( self::record_key( $instance, $invoice_id ) );
+                if ( ! is_array( $record ) ) {
+                    unset( $index[ $invoice_id ] );
+                    continue;
+                }
+                $t = self::created_at( $record );
+                if ( $t >= $cutoff ) {
+                    $index[ $invoice_id ] = $t;
+                    continue;
+                }
+                if ( isset( $open[ $invoice_id ] ) && $t >= $keep_open ) {
+                    // Look again when it is UNPAID_KEEP_DAYS old, so open invoices never crowd out the batch.
+                    $index[ $invoice_id ] = $t + ( $cutoff - $keep_open );
+                    continue;
+                }
+                delete_option( self::record_key( $instance, $invoice_id ) );
                 unset( $index[ $invoice_id ] );
-                continue;
+                ++$deleted;
             }
-            $t = self::created_at( $record );
-            if ( $t >= $cutoff ) {
-                $index[ $invoice_id ] = $t;
-                continue;
-            }
-            if ( isset( $open[ $invoice_id ] ) && $t >= $keep_open ) {
-                // Look again when it is UNPAID_KEEP_DAYS old, so open invoices never crowd out the batch.
-                $index[ $invoice_id ] = $t + ( $cutoff - $keep_open );
-                continue;
-            }
-            delete_option( self::record_key( $instance, $invoice_id ) );
-            unset( $index[ $invoice_id ] );
-            ++$deleted;
         }
         return $deleted;
     }
@@ -175,10 +200,11 @@ class InvoiceCheck {
             update_option( self::cursor_key( $instance ), 'done', false );
             return 0;
         }
+        $wpdb->last_error = '';
         // phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared,WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching -- table name comes from the plugin config.
         $rows = $wpdb->get_results( $wpdb->prepare( "SELECT id, payment_invoice_id, payment_status, created_at FROM {$table} WHERE id > %d ORDER BY id ASC LIMIT %d", (int) $cursor, self::LEGACY_BATCH ), ARRAY_A );
-        if ( ! is_array( $rows ) ) {
-            return 0; // Not read: try again next time, never mark it done.
+        if ( ! is_array( $rows ) || self::db_error() ) {
+            return 0; // Not read (an error gives an empty result, not the end of the table): try again next time, never mark it done.
         }
         $old     = gmdate( 'Y-m-d H:i:s', $cutoff );
         $deleted = 0;
@@ -199,14 +225,11 @@ class InvoiceCheck {
         return $deleted;
     }
 
-    /** @return array<string, int> the ids among $ids whose row is 'unpaid' (as keys), STATUS_CHUNK ids per query. */
-    private static function unpaid_among( string $table, array $ids ): array {
-        $open = array();
-        foreach ( array_chunk( $ids, self::STATUS_CHUNK ) as $chunk ) {
-            $in   = implode( ', ', array_fill( 0, count( $chunk ), '%s' ) );
-            $open = array_merge( $open, self::invoice_ids( $table, "WHERE payment_status = %s AND payment_invoice_id IN ({$in})", 'unpaid', ...$chunk ) );
-        }
-        return array_flip( $open );
+    /** @return array<string, int>|null the ids among $ids (at most STATUS_CHUNK) whose row is 'unpaid', as keys; null on a database error. */
+    private static function unpaid_among( string $table, array $ids ): ?array {
+        $in   = implode( ', ', array_fill( 0, count( $ids ), '%s' ) );
+        $open = self::invoice_ids( $table, "WHERE payment_status = %s AND payment_invoice_id IN ({$in})", 'unpaid', ...$ids );
+        return null === $open ? null : array_flip( $open );
     }
 
     // Keyed by plugin as well, so another Coinsnap plugin on the same site and store never counts this plugin's invoices as its own (6.4).
@@ -232,20 +255,39 @@ class InvoiceCheck {
         return isset( $record['t'] ) ? (int) $record['t'] : (int) get_option( 'coinsnap_core_records_since', 0 );
     }
 
-    /** The plugin's payment table, or null when it has none. */
-    private static function table( PluginInstance $instance ): ?string {
+    /**
+     * The plugin's payment table, null when it has none, false when the database reported an error.
+     *
+     * @return string|null|false
+     */
+    private static function table( PluginInstance $instance ) {
         global $wpdb;
-        $table = PaymentTable::table_name( $instance, $wpdb );
-        return $wpdb->get_var( $wpdb->prepare( 'SHOW TABLES LIKE %s', $table ) ) === $table ? $table : null;
+        $table            = PaymentTable::table_name( $instance, $wpdb );
+        $wpdb->last_error = '';
+        $found            = $wpdb->get_var( $wpdb->prepare( 'SHOW TABLES LIKE %s', $table ) );
+        if ( self::db_error() ) {
+            return false;
+        }
+        return $found === $table ? $table : null;
     }
 
-    /** @return string[] payment_invoice_id of the rows matching $where (with placeholders for $values). */
-    private static function invoice_ids( string $table, string $where, string ...$values ): array {
+    /** @return string[]|null payment_invoice_id of the rows matching $where (with placeholders for $values); null on a database error. */
+    private static function invoice_ids( string $table, string $where, string ...$values ): ?array {
         global $wpdb;
-        $sql = trim( "SELECT payment_invoice_id FROM {$table} {$where}" );
+        $sql              = trim( "SELECT payment_invoice_id FROM {$table} {$where}" );
+        $wpdb->last_error = '';
         // phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared,WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching -- table name comes from the plugin config, values are prepared.
         $ids = $wpdb->get_col( $values ? $wpdb->prepare( $sql, ...$values ) : $sql );
-        return is_array( $ids ) ? array_map( 'strval', $ids ) : array();
+        if ( ! is_array( $ids ) || self::db_error() ) {
+            return null;
+        }
+        return array_map( 'strval', $ids );
+    }
+
+    /** Whether the last wpdb query failed: wpdb then returns null or an empty result instead of throwing. Cleared before each read. */
+    private static function db_error(): bool {
+        global $wpdb;
+        return '' !== (string) ( $wpdb->last_error ?? '' );
     }
 
     private static function same_amount( $paid, string $paid_currency, string $expected, string $expected_currency ): bool {

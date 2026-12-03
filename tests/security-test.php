@@ -23,7 +23,7 @@ use CoinsnapCore\Webhook\Registrar;
 
 $pass = 0; $fail = 0;
 function t(string $name, bool $ok) { global $pass, $fail; if ($ok) { $pass++; } else { $fail++; echo "FAIL: $name\n"; } }
-function reset_state() { $GLOBALS['opts'] = []; $GLOBALS['trans'] = []; $GLOBALS['http'] = []; $GLOBALS['http_log'] = []; $GLOBALS['wpdb']->tables = []; $GLOBALS['wpdb']->created = []; $GLOBALS['wpdb']->throw_on = ''; $GLOBALS['wpdb']->log = []; }
+function reset_state() { $GLOBALS['opts'] = []; $GLOBALS['trans'] = []; $GLOBALS['http'] = []; $GLOBALS['http_log'] = []; $GLOBALS['wpdb']->tables = []; $GLOBALS['wpdb']->created = []; $GLOBALS['wpdb']->throw_on = ''; $GLOBALS['wpdb']->fail_on = ''; $GLOBALS['wpdb']->last_error = ''; $GLOBALS['wpdb']->log = []; }
 function log_text(PluginInstance $i) { $d = $GLOBALS['UPLOADS'] . '/' . $i->get('log_dir_name'); $s = ''; foreach (glob($d . '/*.log') ?: [] as $f) { $s .= file_get_contents($f); } return $s; }
 function clear_logs(PluginInstance $i) { foreach (glob($GLOBALS['UPLOADS'] . '/' . $i->get('log_dir_name') . '/*.log') ?: [] as $f) { unlink($f); } }
 function csig($secret, $body, $t) { return 't=' . $t . ',v1=' . hash_hmac('sha256', $t . '.' . $body, $secret); }
@@ -354,6 +354,88 @@ old_record($A, 'Q', 100); $GLOBALS['wpdb']->tables[$tbl]['Q'] = 'paid';
 t('cu index: first run looks at the 1000 open ones, keeps them', 0 === InvoiceCheck::purge($A, 90) && is_array(get_option(rkey($A, 'O1'))));
 t('cu index: next run reaches the paid one', 1 === InvoiceCheck::purge($A, 90) && false === get_option(rkey($A, 'Q')));
 t('cu index: open ones all still there', 1000 === count(get_option(ikey($A))) && is_array(get_option(rkey($A, 'O1000'))));
+
+// ---------- InvoiceCheck: a database error is "unknown", never "not unpaid" ----------
+// Real wpdb does not throw: it sets last_error and returns null or an empty result.
+function purge_quiet(PluginInstance $i, int $days) { try { return InvoiceCheck::purge($i, $days); } catch (Throwable $e) { return 'threw: ' . get_class($e); } }
+function delete_all_quiet(PluginInstance $i) { try { return InvoiceCheck::delete_all($i); } catch (Throwable $e) { return 'threw: ' . get_class($e); } }
+// 300 old paid indexed records (E1 oldest, so E1..E200 are the first status chunk), and three legacy records.
+function db_error_setup(string $tbl, PluginInstance $A) {
+    reset_state();
+    $ix = [];
+    for ($i = 1; $i <= 300; $i++) { $id = "E$i"; $t = time() - 100 * DAY_IN_SECONDS - (1000 - $i) * 60; $GLOBALS['opts'][rkey($A, $id)] = ['amount' => '1', 'currency' => 'EUR', 't' => $t]; $ix[$id] = $t; $GLOBALS['wpdb']->tables[$tbl][$id] = 'paid'; }
+    $GLOBALS['opts'][ikey($A)] = $ix;
+    foreach (['G1', 'G2', 'G3'] as $id) { old_record($A, $id, 0, true); old_row($tbl, $id, 'paid', 100); }
+    $GLOBALS['opts']['coinsnap_core_records_since'] = time() - 100 * DAY_IN_SECONDS;
+}
+function records_left(PluginInstance $A, array $ids): int { $n = 0; foreach ($ids as $id) { $n += is_array(get_option(rkey($A, $id))) ? 1 : 0; } return $n; }
+$E = array_map(function ($i) { return "E$i"; }, range(1, 300));
+$E1 = array_slice($E, 0, 200); $E2 = array_slice($E, 200);
+
+// The table-existence check fails: not read as "no table".
+db_error_setup($tbl, $A); $ix0 = get_option(ikey($A));
+$GLOBALS['wpdb']->fail_on = 'SHOW TABLES';
+$r = purge_quiet($A, 90);
+t('db error: table check fails: nothing thrown, 0 returned', 0 === $r);
+t('db error: table check fails: nothing deleted', 300 === records_left($A, $E) && 3 === records_left($A, ['G1', 'G2', 'G3']));
+t('db error: table check fails: legacy cursor not done, not moved', false === get_option(ckey($A)));
+t('db error: table check fails: index unchanged', $ix0 === get_option(ikey($A)));
+
+// The status lookup fails on the first chunk: no record of that run deleted.
+db_error_setup($tbl, $A); $ix0 = get_option(ikey($A));
+$GLOBALS['wpdb']->fail_on = "'E1'";
+$r = purge_quiet($A, 90);
+t('db error: first status chunk fails: nothing thrown, 0 returned', 0 === $r);
+t('db error: first status chunk fails: no record deleted', 300 === records_left($A, $E) && 3 === records_left($A, ['G1', 'G2', 'G3']));
+t('db error: first status chunk fails: index unchanged', $ix0 === get_option(ikey($A)));
+t('db error: first status chunk fails: legacy cursor not moved', false === get_option(ckey($A)));
+t('db error: first status chunk fails: no later table query', [] === array_filter($GLOBALS['wpdb']->log, function ($q) { return strpos($q, 'WHERE id >') !== false || strpos($q, "'E201'") !== false; }));
+
+// It fails on the second chunk: the first chunk's work stands, the second chunk is untouched.
+db_error_setup($tbl, $A);
+$GLOBALS['wpdb']->fail_on = "'E201'";
+$r = purge_quiet($A, 90);
+t('db error: second status chunk fails: first chunk deleted, count returned', 200 === $r && 0 === records_left($A, $E1));
+t('db error: second status chunk fails: second chunk untouched', 100 === records_left($A, $E2) && 3 === records_left($A, ['G1', 'G2', 'G3']));
+t('db error: second status chunk fails: index written for the first chunk only', $E2 === array_keys(get_option(ikey($A))));
+t('db error: second status chunk fails: legacy cursor not moved', false === get_option(ckey($A)));
+// The error clears: the next run finishes the work.
+$GLOBALS['wpdb']->fail_on = '';
+$r = purge_quiet($A, 90);
+t('db error: next run completes', 103 === $r && 0 === records_left($A, $E) && 0 === records_left($A, ['G1', 'G2', 'G3']) && [] === get_option(ikey($A)) && 'done' === get_option(ckey($A)));
+
+// An unpaid record 100 days old survives a run in which its status could not be read.
+reset_state();
+$GLOBALS['opts'][ckey($A)] = 'done';
+old_record($A, 'u100', 100); old_row($tbl, 'u100', 'unpaid', 100);
+$GLOBALS['wpdb']->fail_on = "'u100'";
+t('db error: unpaid 100 days old survives a failed status lookup', 0 === purge_quiet($A, 90) && is_array(get_option(rkey($A, 'u100'))) && isset(get_option(ikey($A))['u100']));
+$GLOBALS['wpdb']->fail_on = '';
+t('db error: unpaid 100 days old still survives once the lookup works', 0 === purge_quiet($A, 90) && is_array(get_option(rkey($A, 'u100'))));
+t('db error: open invoice still paid', InvoiceCheck::is_paid($A, 'u100', $inv, false));
+
+// The legacy walk's read fails (wpdb returns an empty result): not read as "end of table".
+reset_state();
+foreach (['G1', 'G2'] as $id) { old_record($A, $id, 0, true); old_row($tbl, $id, 'paid', 100); }
+$GLOBALS['opts']['coinsnap_core_records_since'] = time() - 100 * DAY_IN_SECONDS;
+$GLOBALS['wpdb']->fail_on = 'WHERE id >';
+t('db error: legacy read fails: nothing deleted, cursor not done', 0 === purge_quiet($A, 90) && 2 === records_left($A, ['G1', 'G2']) && false === get_option(ckey($A)));
+$GLOBALS['opts'][ckey($A)] = 1;
+t('db error: legacy read fails: cursor kept where it was', 0 === purge_quiet($A, 90) && 1 === get_option(ckey($A)));
+$GLOBALS['wpdb']->fail_on = '';
+t('db error: legacy read works again: walk resumes from the cursor', 1 === purge_quiet($A, 90) && is_array(get_option(rkey($A, 'G1'))) && false === get_option(rkey($A, 'G2')) && 'done' === get_option(ckey($A)));
+
+// delete_all(): on a database error it removes the indexed records and keeps the legacy cursor.
+foreach (['SHOW TABLES' => 'table check', "FROM $tbl" => 'table read'] as $failing => $what) {
+    db_error_setup($tbl, $A);
+    $GLOBALS['opts'][ckey($A)] = 2;
+    $GLOBALS['wpdb']->fail_on = $failing;
+    $r = delete_all_quiet($A);
+    t("db error: delete_all, $what fails: indexed records deleted and counted", 300 === $r && 0 === records_left($A, $E));
+    t("db error: delete_all, $what fails: legacy records and cursor kept", 3 === records_left($A, ['G1', 'G2', 'G3']) && 2 === get_option(ckey($A)));
+    $GLOBALS['wpdb']->fail_on = '';
+    t("db error: delete_all, $what fails: a later delete_all removes the rest", 3 === delete_all_quiet($A) && 0 === records_left($A, ['G1', 'G2', 'G3']) && false === get_option(ckey($A)) && false === get_option(ikey($A)));
+}
 
 // ---------- BTCPay key acceptance ----------
 $S = 'Store1';

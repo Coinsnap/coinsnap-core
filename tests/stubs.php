@@ -69,14 +69,22 @@ class FakeWpdb {
     public $created = []; // table => [invoice_id => 'Y-m-d H:i:s' created_at]; a row without one was created now
     public $throw_on = ''; // a query containing this text throws, to test that a failure stays contained
     public $log = []; // every query run, in order
+    // A query containing this text fails as real wpdb fails: no exception, last_error set, and an empty
+    // result (null from get_var, [] from get_col and get_results). Every query clears last_error first, as wpdb::flush() does.
+    public $fail_on = ''; public $last_error = '';
     function prepare($q, ...$args) {
         foreach ($args as $a) { $q = preg_replace_callback('/%[sd]/', function ($m) use ($a) { return $m[0] === '%d' ? (string) (int) $a : "'" . addslashes((string) $a) . "'"; }, $q, 1); }
         return $q;
     }
     private function created_at($t, $id) { return $this->created[$t][$id] ?? gmdate('Y-m-d H:i:s'); }
-    private function run($q) { $this->log[] = $q; if ('' !== $this->throw_on && strpos($q, $this->throw_on) !== false) { throw new RuntimeException("failing query: $q"); } }
+    private function run($q) {
+        $this->log[] = $q; $this->last_error = '';
+        if ('' !== $this->throw_on && strpos($q, $this->throw_on) !== false) { throw new RuntimeException("failing query: $q"); }
+        if ('' !== $this->fail_on && strpos($q, $this->fail_on) !== false) { $this->last_error = 'Simulated database error'; return false; }
+        return true;
+    }
     function get_col($q) {
-        $this->run($q);
+        if (!$this->run($q)) { return []; }
         if (preg_match("/^SELECT payment_invoice_id FROM (\S+) WHERE payment_status = '([^']*)' AND payment_invoice_id IN \((.+)\)$/", $q, $m)) {
             preg_match_all("/'((?:[^'\\\\]|\\\\.)*)'/", $m[3], $ids);
             $want = array_map('stripslashes', $ids[1]);
@@ -87,7 +95,7 @@ class FakeWpdb {
     }
     // A row's id is its position in $tables[table] (1-based), so rows added later get higher ids.
     function get_results($q, $output = null) {
-        $this->run($q);
+        if (!$this->run($q)) { return []; }
         if ($output === ARRAY_A && preg_match("/^SELECT id, payment_invoice_id, payment_status, created_at FROM (\S+) WHERE id > (\d+) ORDER BY id ASC LIMIT (\d+)$/", $q, $m)) {
             $rows = []; $id = 0;
             foreach ($this->tables[$m[1]] ?? [] as $inv => $status) {
@@ -98,7 +106,7 @@ class FakeWpdb {
         throw new RuntimeException("unexpected get_results: $q");
     }
     function get_var($q) {
-        $this->run($q);
+        if (!$this->run($q)) { return null; }
         if (preg_match("/^SHOW TABLES LIKE '([^']+)'/", $q, $m)) { return isset($this->tables[$m[1]]) ? $m[1] : null; }
         if (preg_match("/SELECT id FROM (\S+) WHERE payment_invoice_id = '([^']*)'/", $q, $m)) { return isset($this->tables[$m[1]][$m[2]]) ? '1' : null; }
         throw new RuntimeException("unexpected get_var: $q");
