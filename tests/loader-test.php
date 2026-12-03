@@ -61,22 +61,27 @@ function make_copy(string $version, string $name = '', string $php_min = ''): st
     mark_copy($dir, $name !== '' ? $name : $version);
     return $dir;
 }
-// A copy with the old (<= 1.1.1) bootstrap, which returns early when COINSNAP_CORE_VERSION is defined.
+// A copy with an old bootstrap (1.0.0 or 1.1.1), which returns early when COINSNAP_CORE_VERSION is defined.
+// It loads the current src/: the old autoloader maps PluginInstance to the same file name, which is all the scenarios use.
 function make_old_copy(string $version): string {
     global $CORE, $TMP;
-    $dir = "$TMP/old-$version";
+    $fixture = $version === '1.0.0' ? '1.0.0' : '1.1.1';
+    $dir = "$TMP/copy-$version";
     copy_tree("$CORE/src", "$dir/src");
     copy_tree("$CORE/assets", "$dir/assets");
-    file_put_contents("$dir/coinsnap-core.php", set_version((string) file_get_contents(__DIR__ . '/fixtures/coinsnap-core-1.1.1.php.txt'), '1.1.1', $version));
+    file_put_contents("$dir/coinsnap-core.php", set_version((string) file_get_contents(__DIR__ . "/fixtures/coinsnap-core-$fixture.php.txt"), $fixture, $version));
     mark_copy($dir, $version);
     return $dir;
 }
 
 // Runs $body after including each copy's bootstrap in order. Returns [decoded JSON or null, raw output].
+// An entry ['php' => '...'] in $dirs is code run at that point, between the includes.
 function run_scenario(array $dirs, string $body): array {
     global $TMP;
     $includes = '';
-    foreach ($dirs as $d) { $includes .= 'require ' . var_export("$d/coinsnap-core.php", true) . ";\n"; }
+    foreach ($dirs as $d) {
+        $includes .= is_array($d) ? $d['php'] . "\n" : 'require ' . var_export("$d/coinsnap-core.php", true) . ";\n";
+    }
     $script = <<<'PHP'
 <?php
 error_reporting(-1);
@@ -90,7 +95,7 @@ function plugin_dir_path($f) { return dirname($f) . '/'; }
 function plugin_dir_url($f) { return 'https://example.test/' . basename(dirname($f)) . '/'; }
 function esc_html__($s, $d = null) { return $s; }
 function esc_html($s) { return $s; }
-function current_user_can($c) { return true; }
+function current_user_can($c) { return ($GLOBALS['can'] ?? true) && $c === 'manage_options'; }
 function active() { return function_exists('coinsnap_core_active') ? coinsnap_core_active() : null; }
 function notices() { ob_start(); foreach ($GLOBALS['actions']['admin_notices'] ?? [] as $cb) { $cb(); } return ob_get_clean(); }
 
@@ -176,6 +181,59 @@ t('1.2.0 (PHP 7.4) then 1.3.0 (PHP 99.0): notice names PHP 99.0', strpos((string
 check_clean('1.3.0 (PHP 7.4) then 1.2.0 (PHP 99.0)', $r, $raw);
 t('1.3.0 (PHP 7.4) then 1.2.0 (PHP 99.0): classes load', ($r['exists'] ?? null) === true);
 t('1.3.0 (PHP 7.4) then 1.2.0 (PHP 99.0): no notice', ($r['notice'] ?? null) === '');
+
+// An older copy is already running: its classes were loaded before the first new copy was included.
+$use_class = ['php' => 'class_exists("CoinsnapCore\\\\PluginInstance");'];
+$outdated  = 'echo json_encode(["fixture" => \CoinsnapCore\PluginInstance::FIXTURE, "active" => active(), "usable" => coinsnap_core_usable(), "outdated" => coinsnap_core_outdated(), "notice" => notices()]);';
+
+$old100 = make_old_copy('1.0.0');
+$old100_real = realpath($old100); // The bootstrap's __FILE__ is the resolved path (the temp dir may be behind a symlink).
+[$r, $raw] = run_scenario([$old100, $use_class, make_copy('1.2.0')], $outdated);
+check_clean('old 1.0.0 used, then 1.2.0', $r, $raw);
+t('old 1.0.0 used, then 1.2.0: class from 1.0.0', ($r['fixture'] ?? null) === '1.0.0');
+t('old 1.0.0 used, then 1.2.0: legacy true', ($r['active']['legacy'] ?? null) === true);
+t('old 1.0.0 used, then 1.2.0: active version 1.0.0', ($r['active']['version'] ?? null) === '1.0.0');
+t('old 1.0.0 used, then 1.2.0: active dir and url of the old copy', ($r['active']['dir'] ?? null) === "$old100_real/" && ($r['active']['url'] ?? null) === 'https://example.test/copy-1.0.0/');
+t('old 1.0.0 used, then 1.2.0: not usable', ($r['usable'] ?? null) === false);
+t('old 1.0.0 used, then 1.2.0: outdated', ($r['outdated'] ?? null) === ['running' => '1.0.0', 'newest' => '1.2.0', 'running_dir' => "$old100_real/"]);
+
+$old111 = make_old_copy('1.1.1');
+[$r, $raw] = run_scenario([$old111, $use_class, make_copy('1.2.0')], $outdated);
+check_clean('old 1.1.1 used, then 1.2.0', $r, $raw);
+t('old 1.1.1 used, then 1.2.0: class from 1.1.1', ($r['fixture'] ?? null) === '1.1.1');
+t('old 1.1.1 used, then 1.2.0: legacy true', ($r['active']['legacy'] ?? null) === true);
+t('old 1.1.1 used, then 1.2.0: usable', ($r['usable'] ?? null) === true);
+t('old 1.1.1 used, then 1.2.0: outdated newest 1.2.0', ($r['outdated']['newest'] ?? null) === '1.2.0' && ($r['outdated']['running'] ?? null) === '1.1.1');
+
+// Review Focus 1: the choice was frozen by a class load before a newer copy was included.
+[$r, $raw] = run_scenario([make_copy('1.2.0'), $use_class, make_copy('1.3.0')], $outdated);
+check_clean('1.2.0 used, then 1.3.0', $r, $raw);
+t('1.2.0 used, then 1.3.0: active stays 1.2.0', ($r['active']['version'] ?? null) === '1.2.0' && ($r['fixture'] ?? null) === '1.2.0');
+t('1.2.0 used, then 1.3.0: legacy false', ($r['active']['legacy'] ?? null) === false);
+t('1.2.0 used, then 1.3.0: outdated newest 1.3.0', ($r['outdated']['newest'] ?? null) === '1.3.0' && ($r['outdated']['running'] ?? null) === '1.2.0');
+
+[$r, $raw] = run_scenario([make_copy('1.2.0'), make_copy('1.3.0'), $use_class], $outdated);
+check_clean('1.2.0 and 1.3.0, then used', $r, $raw);
+t('1.2.0 and 1.3.0, then used: not outdated', ($r['outdated'] ?? null) === []);
+t('1.2.0 and 1.3.0, then used: no notice', ($r['notice'] ?? null) === '');
+
+// The notice: only for users who can manage options, worded by whether the running copy is usable.
+[$r, $raw] = run_scenario([['php' => '$GLOBALS["can"] = false;'], $old100, $use_class, make_copy('1.2.0')], $outdated);
+check_clean('notice, cannot manage options', $r, $raw);
+t('notice, cannot manage options: outdated', ($r['outdated'] ?? []) !== []);
+t('notice, cannot manage options: prints nothing', ($r['notice'] ?? null) === '');
+
+[$r, $raw] = run_scenario([$old100, $use_class, make_copy('1.2.0')], $outdated);
+check_clean('notice, running 1.0.0', $r, $raw);
+$notice = (string) ($r['notice'] ?? '');
+t('notice, running 1.0.0: names folder and versions', strpos($notice, 'folder "copy-1.0.0"') !== false && strpos($notice, '(1.0.0)') !== false && strpos($notice, 'version 1.2.0') !== false);
+t('notice, running 1.0.0: says payments stop', strpos($notice, 'do not take payments') !== false);
+
+[$r, $raw] = run_scenario([$old111, $use_class, make_copy('1.2.0')], $outdated);
+check_clean('notice, running 1.1.1', $r, $raw);
+$notice = (string) ($r['notice'] ?? '');
+t('notice, running 1.1.1: names folder', strpos($notice, 'folder "copy-1.1.1"') !== false);
+t('notice, running 1.1.1: does not say payments stop', $notice !== '' && strpos($notice, 'do not take payments') === false);
 
 remove_tree($TMP);
 
