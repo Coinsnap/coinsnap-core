@@ -18,8 +18,8 @@ if ( ! defined( 'ABSPATH' ) ) {
 
 /*
  * Several plugins may each bundle a copy of this library. Every copy registers itself here,
- * with the minimum PHP version it needs; the newest registered copy is the one whose classes
- * are loaded (see coinsnap_core_active()).
+ * with the minimum PHP version it needs; the newest registered copy that the running PHP can run is
+ * the one whose classes are loaded (see coinsnap_core_active()).
  */
 ( static function ( string $version, string $file, string $php_min ): void {
 	$dir = dirname( $file );
@@ -47,34 +47,54 @@ if ( ! defined( 'ABSPATH' ) ) {
 if ( ! function_exists( 'coinsnap_core_active' ) ) {
 
 	/*
-	 * Legacy: an old (<= 1.1.1) copy was included before this one and its classes are already in memory.
-	 * That copy keeps running for this request. Captured once, here.
+	 * Legacy: an old (<= 1.1.1) copy was included before this one and some of its classes are already in memory.
+	 * That copy keeps running for this request, so no class may come from a newer copy. Captured once, here.
 	 */
-	$GLOBALS['coinsnap_core_legacy'] = class_exists( 'CoinsnapCore\\PluginInstance', false );
+	$GLOBALS['coinsnap_core_legacy'] = ( static function (): bool {
+		foreach ( array_merge( get_declared_classes(), get_declared_interfaces() ) as $declared ) {
+			if ( 0 === strncasecmp( $declared, 'CoinsnapCore\\', 13 ) ) {
+				return true;
+			}
+		}
+		return false;
+	} )();
 
 	/**
-	 * The bundled copy whose classes are loaded: the highest registered version, or, in the legacy
-	 * case, the old copy already running. The first call freezes the choice.
+	 * The bundled copy whose classes are loaded: the highest registered version whose minimum PHP is met
+	 * (the highest registered version if none can run; then nothing loads), or, in the legacy case, the
+	 * old copy already running. The first call freezes the choice.
 	 *
-	 * @return array{version: string, dir: string, url: string, legacy: bool} dir and url end with a slash.
+	 * @return array{version: string, dir: string, url: string, legacy: bool} dir and url end with a slash
+	 *         (legacy without the old copy's constants: version '0.0.0', dir and url '').
 	 */
 	function coinsnap_core_active(): array {
 		static $active = null;
 		if ( null === $active && ! empty( $GLOBALS['coinsnap_core_legacy'] ) ) {
+			// The old bootstrap defined these constants. If this file defined them, the classes came from elsewhere.
+			$known = defined( 'COINSNAP_CORE_VERSION' ) && defined( 'COINSNAP_CORE_PLUGIN_DIR' ) && defined( 'COINSNAP_CORE_PLUGIN_URL' )
+				&& ! ( defined( 'COINSNAP_CORE_PLUGIN_FILE' ) && __FILE__ === COINSNAP_CORE_PLUGIN_FILE );
 			$active = array(
-				'version' => (string) COINSNAP_CORE_VERSION,
-				'dir'     => (string) COINSNAP_CORE_PLUGIN_DIR,
-				'url'     => (string) COINSNAP_CORE_PLUGIN_URL,
+				'version' => $known ? (string) COINSNAP_CORE_VERSION : '0.0.0',
+				'dir'     => $known ? (string) COINSNAP_CORE_PLUGIN_DIR : '',
+				'url'     => $known ? (string) COINSNAP_CORE_PLUGIN_URL : '',
 				'legacy'  => true,
 			);
 		}
 		if ( null === $active ) {
-			$version = '';
+			$version  = '';
+			$runnable = '';
 			foreach ( array_keys( $GLOBALS['coinsnap_core_copies'] ) as $candidate ) {
 				$candidate = (string) $candidate;
 				if ( '' === $version || version_compare( $candidate, $version, '>' ) ) {
 					$version = $candidate;
 				}
+				$php_min = (string) ( $GLOBALS['coinsnap_core_php_min'][ $candidate ] ?? '' );
+				if ( version_compare( PHP_VERSION, $php_min, '>=' ) && ( '' === $runnable || version_compare( $candidate, $runnable, '>' ) ) ) {
+					$runnable = $candidate;
+				}
+			}
+			if ( '' !== $runnable ) {
+				$version = $runnable;
 			}
 			$dir    = $GLOBALS['coinsnap_core_copies'][ $version ];
 			$active = array(
@@ -95,10 +115,13 @@ if ( ! function_exists( 'coinsnap_core_active' ) ) {
 	}
 
 	/**
-	 * A copy newer than the running one is registered: an old copy is running (legacy), or the choice
-	 * was frozen before the newer copy was included.
+	 * A copy newer than the running one is registered: an old copy is running (legacy), the choice was
+	 * frozen before the newer copy was included, or the newer copy needs a newer PHP.
 	 *
-	 * @return array{running: string, newest: string, running_dir: string}|array{} Empty when the newest copy runs.
+	 * plugin: the folder directly under the plugins directory that holds the running copy; for a copy
+	 * outside the plugins directory, its path as plugin_basename() returns it.
+	 *
+	 * @return array{running: string, newest: string, running_dir: string, plugin: string}|array{} Empty when the newest copy runs.
 	 */
 	function coinsnap_core_outdated(): array {
 		$active = coinsnap_core_active();
@@ -112,17 +135,40 @@ if ( ! function_exists( 'coinsnap_core_active' ) ) {
 		if ( $newest === $active['version'] ) {
 			return array();
 		}
+		$plugin = '';
+		if ( '' !== $active['dir'] ) {
+			$plugin = plugin_basename( $active['dir'] );
+			$folder = explode( '/', $plugin )[0];
+			$real   = realpath( $active['dir'] );
+			if ( '' !== $folder && false !== $real && defined( 'WP_PLUGIN_DIR' ) && realpath( WP_PLUGIN_DIR . '/' . $plugin ) === $real ) {
+				$plugin = $folder;
+			}
+		}
 		return array(
 			'running'     => $active['version'],
 			'newest'      => $newest,
 			'running_dir' => $active['dir'],
+			'plugin'      => $plugin,
 		);
 	}
 
-	// Outdated copy running: tell administrators which plugin carries it.
+	// Outdated copy running: tell administrators which plugin carries it, if updating that plugin helps.
 	add_action( 'admin_notices', function () {
 		$outdated = coinsnap_core_outdated();
 		if ( array() === $outdated || ! current_user_can( 'manage_options' ) ) {
+			return;
+		}
+		// The newest copy newer than the running one that this PHP can run; none: updating would not help.
+		$target = '';
+		foreach ( array_keys( $GLOBALS['coinsnap_core_copies'] ) as $candidate ) {
+			$candidate = (string) $candidate;
+			if ( version_compare( $candidate, $outdated['running'], '>' )
+				&& version_compare( PHP_VERSION, (string) ( $GLOBALS['coinsnap_core_php_min'][ $candidate ] ?? '' ), '>=' )
+				&& ( '' === $target || version_compare( $candidate, $target, '>' ) ) ) {
+				$target = $candidate;
+			}
+		}
+		if ( '' === $target ) {
 			return;
 		}
 		$usable = coinsnap_core_usable();
@@ -130,9 +176,9 @@ if ( ! function_exists( 'coinsnap_core_active' ) ) {
 		printf(
 			/* translators: 1: plugin folder name 2: running library version 3: newest library version */
 			esc_html__( 'The plugin in the folder "%1$s" carries an older Coinsnap payment library (%2$s). Update it, so that all Coinsnap plugins on this site use version %3$s.', 'coinsnap-core' ),
-			esc_html( basename( $outdated['running_dir'] ) ),
+			esc_html( $outdated['plugin'] ),
 			esc_html( $outdated['running'] ),
-			esc_html( $outdated['newest'] )
+			esc_html( $target )
 		);
 		if ( ! $usable ) {
 			echo ' ' . esc_html__( 'Until then, Coinsnap plugins that need the newer library do not take payments.', 'coinsnap-core' );
@@ -140,7 +186,7 @@ if ( ! function_exists( 'coinsnap_core_active' ) ) {
 		echo '</p></div>';
 	} );
 
-	// PHP version check: on a PHP older than the active copy's minimum, nothing loads and admins see a notice.
+	// PHP version check: when no registered copy can run on this PHP, nothing loads and admins see a notice.
 	// A legacy copy has no entry here; it checks its own minimum.
 	add_action( 'admin_notices', function () {
 		$php_min = $GLOBALS['coinsnap_core_php_min'][ coinsnap_core_active()['version'] ] ?? null;
