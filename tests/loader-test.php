@@ -237,5 +237,24 @@ t('notice, running 1.1.1: does not say payments stop', $notice !== '' && strpos(
 
 remove_tree($TMP);
 
+// The Composer package: plugins require coinsnap/coinsnap-core and include its bootstrap, never vendor/autoload.php.
+$composer = json_decode((string) @file_get_contents("$CORE/composer.json"), true);
+t('composer.json decodes', is_array($composer));
+$composer = is_array($composer) ? $composer : [];
+t('composer.json: name', ($composer['name'] ?? null) === 'coinsnap/coinsnap-core');
+t('composer.json: type library', ($composer['type'] ?? null) === 'library');
+t('composer.json: require php >=7.4', ($composer['require']['php'] ?? null) === '>=7.4');
+t('composer.json: license', ($composer['license'] ?? null) === 'GPL-2.0-or-later');
+t('composer.json: no autoload', !array_key_exists('autoload', $composer));
+$attributes = preg_split('/\R/', (string) @file_get_contents("$CORE/.gitattributes"));
+foreach (['/tests export-ignore', '/.gitignore export-ignore', '/.gitattributes export-ignore'] as $line) {
+    t(".gitattributes: $line", in_array($line, $attributes, true));
+}
+$bootstrap = (string) file_get_contents("$CORE/coinsnap-core.php");
+t('version 1.2.0 in the header', $REPO_VERSION === '1.2.0');
+t('version 1.2.0 registered', preg_match("/\\}\\s*\\)\\(\\s*'1\\.2\\.0',\\s*__FILE__,/", $bootstrap) === 1);
+preg_match('/^##\s+(\S+)/m', (string) file_get_contents("$CORE/CHANGELOG.md"), $m);
+t('version 1.2.0 at the top of CHANGELOG.md', ($m[1] ?? null) === '1.2.0');
+
 echo "\n$pass passed, $fail failed (PHP " . PHP_VERSION . ")\n";
 exit($fail ? 1 : 0);

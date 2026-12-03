@@ -32,7 +32,7 @@ If you've ever shipped a WordPress plugin that talks to a payment processor, you
 
 Before Coinsnap Core, each of our plugins (Donation, Invoice Form, Paywall, Crowdfunding, Voting) re-implemented the same ~500 lines of payment glue. The result: five subtly different API clients, five BTCPay auth flows, five webhook verifiers, five settings pages that "almost" looked the same.
 
-Coinsnap Core replaces all of that with **one shared library** that each plugin loads via a `vendor/coinsnap-core/` directory. A built-in double-load guard (`COINSNAP_CORE_VERSION`) ensures only one copy runs even when several Coinsnap plugins are active simultaneously.
+Coinsnap Core replaces all of that with **one shared library** that each plugin installs with Composer into its own `vendor/coinsnap/coinsnap-core/` directory. When several Coinsnap plugins are active, each bundled copy registers itself and only one copy runs: the newest, whatever the plugin load order (see `coinsnap_core_active()`).
 
 The library is **not** a singleton. Every consuming plugin creates its own `PluginInstance` with plugin-specific settings (option key, DB table, REST namespace, referral code, etc.) and passes that instance into the core classes. One library, many plugins, zero collisions.
 
@@ -62,30 +62,40 @@ The library is **not** a singleton. Every consuming plugin creates its own `Plug
 
 ## Installation
 
-Coinsnap Core is designed to be **bundled inside** your plugin's `vendor/` directory, not installed from the WordPress plugin directory. This keeps your plugin self-contained and lets the double-load guard handle the case where multiple Coinsnap-based plugins are active.
+Coinsnap Core is **bundled inside** your plugin, not installed from the WordPress plugin directory. It is a Composer package, `coinsnap/coinsnap-core`, with no dependencies. Add it to your plugin's `composer.json`:
 
-### Option 1: Git submodule (recommended for active development)
-
-```bash
-cd your-plugin/
-git submodule add https://github.com/coinsnap/coinsnap-core.git vendor/coinsnap-core
+```json
+{
+  "repositories": [ { "type": "vcs", "url": "https://github.com/Coinsnap/coinsnap-core" } ],
+  "require": { "coinsnap/coinsnap-core": "1.2.0" }
+}
 ```
 
-### Option 2: Manual copy
-
-Download the latest release and extract it to `your-plugin/vendor/coinsnap-core/`.
-
-### Option 3: Symlink (for local development across multiple consumer plugins)
-
-```bash
-ln -s /absolute/path/to/coinsnap-core your-plugin/vendor/coinsnap-core
-```
+Run `composer install` and **commit `vendor/`** (and `composer.lock`): WordPress sites don't run Composer, so the plugin ships with the core inside it.
 
 Then load it from your main plugin file:
 
 ```php
-require_once plugin_dir_path( __FILE__ ) . 'vendor/coinsnap-core/coinsnap-core.php';
+require_once plugin_dir_path( __FILE__ ) . 'vendor/coinsnap/coinsnap-core/coinsnap-core.php';
 ```
+
+**Do not include `vendor/autoload.php`.** The package deliberately has no Composer autoloading: the core's own loader in `coinsnap-core.php` picks the newest of all copies bundled by the plugins on the site, which an autoloader generated for one plugin cannot do.
+
+To update to a newer release, change the version in `require` and run:
+
+```bash
+composer update coinsnap/coinsnap-core
+```
+
+### Using core from a plugin
+
+Several active plugins may each bundle a copy of the core. Every copy registers itself when its `coinsnap-core.php` is included; the copy that runs is chosen the first time a `CoinsnapCore\` class is used (or `coinsnap_core_active()` is called), and it is the newest copy registered by then. Copies registered afterwards are ignored for that request, and administrators see a notice naming the plugin that carries the older copy.
+
+So include `coinsnap-core.php` when your main plugin file loads, but use the first `CoinsnapCore\` class on `plugins_loaded` or later (as in the examples below), never while your main plugin file is being included. Then every active plugin has registered its copy before the choice is made.
+
+- `coinsnap_core_active()` returns the running copy: `version`, `dir`, `url`, `legacy` (an old copy, 1.1.1 or older, was loaded and used first).
+- `coinsnap_core_usable()` returns `false` when the running copy is older than 1.1.0 and cannot take payments safely; don't create invoices then.
+- The constants `COINSNAP_CORE_VERSION`, `COINSNAP_CORE_PLUGIN_FILE`, `COINSNAP_CORE_PLUGIN_DIR`, `COINSNAP_CORE_PLUGIN_URL` and `COINSNAP_CORE_PHP_VERSION` are deprecated: they describe the first copy included, not necessarily the one running.
 
 ---
 
@@ -99,7 +109,7 @@ Here's the minimum viable plugin that creates a Bitcoin invoice:
  * Plugin Name: My Bitcoin Plugin
  */
 
-require_once plugin_dir_path( __FILE__ ) . 'vendor/coinsnap-core/coinsnap-core.php';
+require_once plugin_dir_path( __FILE__ ) . 'vendor/coinsnap/coinsnap-core/coinsnap-core.php';
 
 use CoinsnapCore\PluginInstance;
 use CoinsnapCore\Util\ProviderFactory;
@@ -146,13 +156,13 @@ That's it. No custom API client, no curl, no settings page to build.
 
 ```
 your-plugin/
-├── your-plugin.php                  ← requires vendor/coinsnap-core/coinsnap-core.php
+├── your-plugin.php                  ← requires vendor/coinsnap/coinsnap-core/coinsnap-core.php
 ├── src/                             ← your plugin-specific code
 │   ├── Shortcodes/
 │   ├── Webhooks/
 │   └── ...
 └── vendor/
-    └── coinsnap-core/               ← this library
+    └── coinsnap/coinsnap-core/      ← this library (Composer package)
         ├── coinsnap-core.php        ← bootstrap + autoloader
         └── src/
             ├── class-plugin-instance.php
@@ -212,8 +222,8 @@ define( 'MBC_PLUGIN_FILE', __FILE__ );
 define( 'MBC_PLUGIN_DIR',  plugin_dir_path( __FILE__ ) );
 define( 'MBC_PLUGIN_URL',  plugin_dir_url( __FILE__ ) );
 
-// 1. Load the core library (double-load guard inside).
-require_once MBC_PLUGIN_DIR . 'vendor/coinsnap-core/coinsnap-core.php';
+// 1. Register the bundled core (the newest copy on the site runs; use its classes from plugins_loaded on).
+require_once MBC_PLUGIN_DIR . 'vendor/coinsnap/coinsnap-core/coinsnap-core.php';
 
 use CoinsnapCore\PluginInstance;
 use CoinsnapCore\Util\ProviderFactory;
@@ -502,7 +512,7 @@ The callback accepts the key only with the one-time `state` issued by `handle_bt
 Yes. The classes are loosely coupled. You can use only `HttpClient` and `ExchangeRates` without ever touching `SettingsPage` or `TransactionsPage`. Start small, adopt more as you need it.
 
 **What happens if two plugins bundle different versions of coinsnap-core?**
-The first one loaded wins (the `COINSNAP_CORE_VERSION` guard). Keep your bundled version up to date, or add a `composer`-style version constraint check in your main plugin file if you need stricter behavior.
+The newest one runs, whatever the plugin load order, provided no plugin uses a `CoinsnapCore\` class before `plugins_loaded` (see [Using core from a plugin](#using-core-from-a-plugin)). If an older copy runs anyway, for example a plugin with core 1.1.1 or older was loaded and used first, administrators see a notice naming that plugin, and `coinsnap_core_usable()` tells your plugin whether the running copy can take payments. Keep your bundled version up to date with `composer update coinsnap/coinsnap-core`.
 
 **Does this work with WooCommerce?**
 Coinsnap publishes a separate WooCommerce gateway plugin — don't use `coinsnap-core` for that. Use `coinsnap-core` when you're building *non-WooCommerce* payment experiences (paywalls, donations, custom checkouts).

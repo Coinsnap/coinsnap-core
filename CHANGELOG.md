@@ -1,5 +1,15 @@
 # Changelog
 
+## 1.2.0 - 2026-12-03
+
+Upgrade note for consuming plugins: install the core with Composer (`coinsnap/coinsnap-core`, see README "Installation"), and use a `CoinsnapCore\` class for the first time on `plugins_loaded` or later, never while your main plugin file is being included. The copy that runs is chosen on that first use; a copy registered afterwards is ignored for the request, and administrators see a notice naming the plugin with the older copy.
+
+- New: Composer package `coinsnap/coinsnap-core` (no dependencies, no autoloader: plugins include `vendor/coinsnap/coinsnap-core/coinsnap-core.php`). `tests/` is left out of the package archive.
+- Change: when several plugins bundle the core, the newest bundled copy runs, whatever the plugin load order. Before, the copy of the plugin loaded first ran, and a newer copy in another plugin was never used. Each copy registers itself in `$GLOBALS['coinsnap_core_copies']`; `coinsnap_core_active()` returns the running copy (`version`, `dir`, `url`, `legacy`). The minimum PHP version checked is that of the running copy.
+- New: when an older copy runs (a plugin with core 1.1.1 or older was loaded and used first, or the choice was made before a newer copy was included), administrators see a notice naming the plugin folder that carries it and both versions. `coinsnap_core_usable()` tells a plugin whether the running copy can take payments (1.1.0 or later); below that the notice also says that Coinsnap plugins needing the newer core do not take payments. `coinsnap_core_outdated()` returns the running and newest versions, or an empty array.
+- Deprecated: the constants `COINSNAP_CORE_VERSION`, `COINSNAP_CORE_PLUGIN_FILE`, `COINSNAP_CORE_PLUGIN_DIR`, `COINSNAP_CORE_PLUGIN_URL` and `COINSNAP_CORE_PHP_VERSION`. They are still defined, once, for older plugins, but describe the first bundled copy included, not necessarily the one running. Use `coinsnap_core_active()`.
+- Security: `check_webhook()` (Coinsnap and BTCPay Server) follows guide rule 6.15: only Coinsnap's `HTTP 400` with the message `No webhooks found.` (and an empty `200` list) means "no webhook". It now returns `true` (keep the stored webhook and its secret) for 401, 403, 429, any other 4xx, and a 2xx answer without a readable list of webhooks, where it returned `false` before and plugins then registered a new webhook. A 2xx answer whose body is a JSON object no longer throws a `TypeError`.
+
 ## 1.1.1 - 2026-12-01
 
 - New: `create_invoice()` sends `$invoice_data['order_id']` as the top-level `orderId` on Coinsnap (Coinsnap shows and searches it, and without it generates its own `CS-…` number and writes that into `metadata.orderId`). On BTCPay Server it goes in `metadata.orderId`, where BTCPay reads it. `metadata.orderId` and the top-level field always carry the same value.

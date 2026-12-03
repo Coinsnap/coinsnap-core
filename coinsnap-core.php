@@ -2,7 +2,7 @@
 /**
  * Plugin Name: Coinsnap Core
  * Description: Shared payment infrastructure for Coinsnap WordPress plugins.
- * Version: 1.1.1
+ * Version: 1.2.0
  * Requires PHP: 7.4
  * Author: Coinsnap
  * Author URI: https://coinsnap.io
@@ -41,7 +41,7 @@ if ( ! defined( 'ABSPATH' ) ) {
 	if ( ! defined( 'COINSNAP_CORE_PHP_VERSION' ) ) {
 		define( 'COINSNAP_CORE_PHP_VERSION', $php_min );
 	}
-} )( '1.1.1', __FILE__, '7.4' );
+} )( '1.2.0', __FILE__, '7.4' );
 
 // Defined once, by the first copy of 1.2.0 or later that is included. Must keep its meaning in later versions.
 if ( ! function_exists( 'coinsnap_core_active' ) ) {

@@ -1,0 +1,9 @@
+{
+    "name": "coinsnap/coinsnap-core",
+    "description": "Shared payment infrastructure for Coinsnap WordPress plugins.",
+    "type": "library",
+    "license": "GPL-2.0-or-later",
+    "require": {
+        "php": ">=7.4"
+    }
+}
