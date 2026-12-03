@@ -152,7 +152,17 @@ class BTCPayProvider implements PaymentProviderInterface {
 			}
 
 			$storeWebhooks = json_decode( wp_remote_retrieve_body( $res ), true );
-			if ( is_array( $storeWebhooks ) ) {
+			// A readable list: every element is an array with string id and url (an object body is not one).
+			$readable = is_array( $storeWebhooks );
+			if ( $readable ) {
+				foreach ( $storeWebhooks as $item ) {
+					if ( ! is_array( $item ) || ! isset( $item['id'], $item['url'] ) || ! is_string( $item['id'] ) || ! is_string( $item['url'] ) ) {
+						$readable = false;
+						break;
+					}
+				}
+			}
+			if ( $readable ) {
 
 				// Registered webhooks analysis.
 				foreach ( $storeWebhooks as $webhook ) {

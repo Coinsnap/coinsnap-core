@@ -164,7 +164,17 @@ class CoinsnapProvider implements PaymentProviderInterface {
 			return true; // Not a readable list (401, 403, 429, other 4xx): unknown, not missing.
 		}
 
-		if ( is_array( $storeWebhooks ) ) {
+		// A readable list: every element is an array with string id and url (an object body is not one).
+		$readable = is_array( $storeWebhooks );
+		if ( $readable ) {
+			foreach ( $storeWebhooks as $item ) {
+				if ( ! is_array( $item ) || ! isset( $item['id'], $item['url'] ) || ! is_string( $item['id'] ) || ! is_string( $item['url'] ) ) {
+					$readable = false;
+					break;
+				}
+			}
+		}
+		if ( $readable ) {
 
 			// Registered webhooks analysis.
 			foreach ( $storeWebhooks as $webhook ) {

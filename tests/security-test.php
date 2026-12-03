@@ -238,6 +238,12 @@ $cases615 = [
     ['btcpay', '401', resp(401, []), true],
     ['btcpay', '400 No webhooks found. (not a BTCPay reply)', resp(400, ['message' => 'No webhooks found.']), true],
     ['btcpay', '200 empty list', resp(200, []), false],
+    ['coinsnap', '200 not json', resp(200, 'not json'), true],
+    ['coinsnap', '200 empty body', resp(200, ''), true],
+    ['coinsnap', '200 object body', resp(200, ['message' => 'x']), true],
+    ['btcpay', '200 not json', resp(200, 'not json'), true],
+    ['btcpay', '200 empty body', resp(200, ''), true],
+    ['btcpay', '200 object body', resp(200, ['message' => 'x']), true],
 ];
 foreach ($cases615 as [$prov, $label, $answer, $expect]) {
     [$res, $clean] = cw615($prov, $answer);
