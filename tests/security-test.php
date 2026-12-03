@@ -23,7 +23,7 @@ use CoinsnapCore\Webhook\Registrar;
 
 $pass = 0; $fail = 0;
 function t(string $name, bool $ok) { global $pass, $fail; if ($ok) { $pass++; } else { $fail++; echo "FAIL: $name\n"; } }
-function reset_state() { $GLOBALS['opts'] = []; $GLOBALS['trans'] = []; $GLOBALS['http'] = []; $GLOBALS['http_log'] = []; $GLOBALS['wpdb']->tables = []; }
+function reset_state() { $GLOBALS['opts'] = []; $GLOBALS['trans'] = []; $GLOBALS['http'] = []; $GLOBALS['http_log'] = []; $GLOBALS['wpdb']->tables = []; $GLOBALS['wpdb']->created = []; $GLOBALS['wpdb']->throw_on = ''; }
 function log_text(PluginInstance $i) { $d = $GLOBALS['UPLOADS'] . '/' . $i->get('log_dir_name'); $s = ''; foreach (glob($d . '/*.log') ?: [] as $f) { $s .= file_get_contents($f); } return $s; }
 function clear_logs(PluginInstance $i) { foreach (glob($GLOBALS['UPLOADS'] . '/' . $i->get('log_dir_name') . '/*.log') ?: [] as $f) { unlink($f); } }
 function csig($secret, $body, $t) { return 't=' . $t . ',v1=' . hash_hmac('sha256', $t . '.' . $body, $secret); }
@@ -142,6 +142,114 @@ t('mpo failed -> paid', PaymentTable::mark_paid_once($A, 'p3'));
 t('mpo already paid false', !PaymentTable::mark_paid_once($A, 'p4'));
 t('mpo empty id false', !PaymentTable::mark_paid_once($A, ''));
 t('mpo unknown id false', !PaymentTable::mark_paid_once($A, 'nope'));
+
+// ---------- InvoiceCheck: clean-up ----------
+reset_state();
+function rkey(PluginInstance $i, string $id) { return 'coinsnap_core_inv_' . md5($i->option_key() . '|' . $id); }
+function ikey(PluginInstance $i) { return 'coinsnap_core_inv_index_' . md5($i->option_key()); }
+// A record (and index entry) written $days ago; $legacy: as 1.1.x/1.2.0 wrote it, without 't' and not indexed.
+function old_record(PluginInstance $i, string $id, int $days, bool $legacy = false) {
+    $t = time() - $days * DAY_IN_SECONDS;
+    $GLOBALS['opts'][rkey($i, $id)] = ['amount' => '10.00000000', 'currency' => 'EUR'] + ($legacy ? [] : ['t' => $t]);
+    if (!$legacy) { $ix = get_option(ikey($i), []); $ix[$id] = $t; $GLOBALS['opts'][ikey($i)] = $ix; }
+}
+function old_row(string $tbl, string $id, string $status, int $days) { $GLOBALS['wpdb']->tables[$tbl][$id] = $status; $GLOBALS['wpdb']->created[$tbl][$id] = gmdate('Y-m-d H:i:s', time() - $days * DAY_IN_SECONDS); }
+$tbl = 'wp_plugA_payments'; $tblB = 'wp_plugB_payments';
+$inv = ['status' => 'Settled', 'currency' => 'EUR', 'fiatAmount' => 10, 'additionalStatus' => 'None'];
+
+InvoiceCheck::record($A, 'c1', '10.00000000', 'EUR');
+$rec = get_option(rkey($A, 'c1')); $ix = get_option(ikey($A));
+t('cu record has amount, currency, t within 2 s', is_array($rec) && '10.00000000' === $rec['amount'] && 'EUR' === $rec['currency'] && is_int($rec['t'] ?? null) && abs($rec['t'] - time()) <= 2);
+t('cu record has no other key', ['amount', 'currency', 't'] === array_keys($rec));
+t('cu record not autoloaded', false === ($GLOBALS['autoload'][rkey($A, 'c1')] ?? null));
+t('cu index has the invoice id with its time', is_array($ix) && isset($ix['c1']) && abs($ix['c1'] - time()) <= 2);
+t('cu index not autoloaded', false === ($GLOBALS['autoload'][ikey($A)] ?? null));
+t('cu record written before the index', array_search(rkey($A, 'c1'), array_keys($GLOBALS['opts']), true) < array_search(ikey($A), array_keys($GLOBALS['opts']), true));
+InvoiceCheck::record($A, 'c2', '5.00000000', 'USD');
+t('cu index keeps earlier ids', ['c1', 'c2'] === array_keys(get_option(ikey($A))));
+t('cu index ids are per plugin', false === get_option(ikey($B)));
+
+// Plugin A with a payment table; plugin B has records of the same invoice ids.
+reset_state();
+$GLOBALS['opts']['coinsnap_core_records_since'] = time() - 100 * DAY_IN_SECONDS;
+old_record($A, 'paid', 100);         old_row($tbl, 'paid', 'paid', 100);
+old_record($A, 'open', 100);         old_row($tbl, 'open', 'unpaid', 100);
+old_record($A, 'recent', 10);        old_row($tbl, 'recent', 'paid', 10);
+old_record($A, 'failed', 100);       old_row($tbl, 'failed', 'failed', 100);
+old_record($A, 'norow', 100);
+old_record($A, 'lpaid', 0, true);    old_row($tbl, 'lpaid', 'paid', 100);
+old_record($A, 'lopen', 0, true);    old_row($tbl, 'lopen', 'unpaid', 100);
+old_record($A, 'lrecent', 0, true);  old_row($tbl, 'lrecent', 'paid', 10);
+old_record($A, 'fresh', 1);          old_row($tbl, 'fresh', 'paid', 100); // record newer than its row: the record's time counts
+foreach (['paid', 'open', 'lpaid'] as $id) { old_record($B, $id, 100, 'lpaid' === $id); old_row($tblB, $id, 'paid', 100); }
+$before_B = array_filter($GLOBALS['opts'], function ($k) use ($B) { return strpos($k, 'coinsnap_core_inv_') === 0 && in_array($k, [rkey($B, 'paid'), rkey($B, 'open'), rkey($B, 'lpaid'), ikey($B)], true); }, ARRAY_FILTER_USE_KEY);
+$n = InvoiceCheck::purge($A, 90);
+$ix = get_option(ikey($A));
+t('cu purge: 100 days old, row paid: deleted', false === get_option(rkey($A, 'paid')));
+t('cu purge: its index entry gone', !isset($ix['paid']));
+t('cu purge: 100 days old, row unpaid: kept', is_array(get_option(rkey($A, 'open'))) && isset($ix['open']));
+t('cu purge: 10 days old: kept', is_array(get_option(rkey($A, 'recent'))) && isset($ix['recent']));
+t('cu purge: 100 days old, row failed: deleted', false === get_option(rkey($A, 'failed')));
+t('cu purge: 100 days old, no row: deleted', false === get_option(rkey($A, 'norow')) && !isset($ix['norow']));
+t('cu purge: without t, records_since 100 days ago, row paid: deleted', false === get_option(rkey($A, 'lpaid')));
+t('cu purge: without t, row unpaid: kept', is_array(get_option(rkey($A, 'lopen'))));
+t('cu purge: without t, row 10 days old: kept', is_array(get_option(rkey($A, 'lrecent'))));
+t('cu purge: record 1 day old, row 100 days old: kept', is_array(get_option(rkey($A, 'fresh'))) && isset($ix['fresh']));
+t('cu purge: returns how many were deleted', 4 === $n);
+t('cu purge: plugin B records and index untouched', $before_B === array_intersect_key($GLOBALS['opts'], $before_B) && 4 === count($before_B));
+t('cu purge: second run deletes nothing', 0 === InvoiceCheck::purge($A, 90));
+t('cu purge: open invoice still paid with a matching Settled invoice', InvoiceCheck::is_paid($A, 'open', $inv, false));
+t('cu purge: open invoice still refused with a wrong amount', !InvoiceCheck::is_paid($A, 'open', ['fiatAmount' => 9] + $inv, false));
+t('cu purge: unpaid row protects whatever the age', 2 === InvoiceCheck::purge($A, 5) && false === get_option(rkey($A, 'recent')) && is_array(get_option(rkey($A, 'open'))) && is_array(get_option(rkey($A, 'lopen'))));
+t('cu purge: paid invoice without record: what is_paid answers for no record', !InvoiceCheck::is_paid($A, 'paid', $inv, false));
+t('cu purge: B still paid', InvoiceCheck::is_paid($B, 'paid', $inv, false));
+
+// A lost index entry (two record() calls at the same moment) never deletes a record that should stay.
+reset_state();
+InvoiceCheck::record($A, 'lost', '10.00000000', 'EUR'); $GLOBALS['wpdb']->tables[$tbl]['lost'] = 'paid';
+InvoiceCheck::record($A, 'lost2', '10.00000000', 'EUR'); old_row($tbl, 'lost2', 'paid', 100);
+InvoiceCheck::record($A, 'lost3', '10.00000000', 'EUR'); $GLOBALS['wpdb']->tables[$tbl]['lost3'] = 'unpaid';
+$GLOBALS['opts'][ikey($A)] = [];
+t('cu lost index entry: nothing deleted', 0 === InvoiceCheck::purge($A, 90) && is_array(get_option(rkey($A, 'lost'))) && is_array(get_option(rkey($A, 'lost2'))));
+t('cu lost index entry: is_paid unchanged', InvoiceCheck::is_paid($A, 'lost3', $inv, false) && !InvoiceCheck::is_paid($A, 'lost3', ['fiatAmount' => 9] + $inv, false));
+// An index entry older than its record (written again): the record's own time counts.
+$GLOBALS['opts'][ikey($A)] = ['lost' => time() - 100 * DAY_IN_SECONDS];
+t('cu old index entry, new record: kept', 0 === InvoiceCheck::purge($A, 90) && is_array(get_option(rkey($A, 'lost'))));
+// Index entry without its record: the entry is dropped, nothing counted.
+$GLOBALS['opts'][ikey($A)] = ['gone' => time() - 100 * DAY_IN_SECONDS, 'lost' => time()];
+t('cu index entry without record dropped', 0 === InvoiceCheck::purge($A, 90) && ['lost'] === array_keys(get_option(ikey($A))));
+$GLOBALS['opts'][ikey($A)] = 'junk';
+t('cu unreadable index: no error, nothing deleted', 0 === InvoiceCheck::purge($A, 90) && is_array(get_option(rkey($A, 'lost'))));
+t('cu purge(0) keeps a record made now', 0 === InvoiceCheck::purge($A, 0) && is_array(get_option(rkey($A, 'lost'))));
+
+// A plugin without a payment table: age alone decides; records made before the index stay.
+reset_state();
+$N2 = new PluginInstance(['option_key' => 'plugN2', 'table_suffix' => 'plugN2_none']);
+$GLOBALS['opts']['coinsnap_core_records_since'] = time() - 100 * DAY_IN_SECONDS;
+old_record($N2, 'old', 100); old_record($N2, 'new', 10); old_record($N2, 'legacy', 0, true);
+old_record($A, 'old', 100);
+t('cu no table: purge returns 1', 1 === InvoiceCheck::purge($N2, 90));
+t('cu no table: old record deleted', false === get_option(rkey($N2, 'old')) && !isset(get_option(ikey($N2))['old']));
+t('cu no table: new record kept', is_array(get_option(rkey($N2, 'new'))));
+t('cu no table: record from before the index stays', is_array(get_option(rkey($N2, 'legacy'))));
+t('cu no table: other plugin same id untouched', is_array(get_option(rkey($A, 'old'))));
+
+// delete_all(): every record of this plugin and its index; other plugins' stay.
+reset_state();
+old_record($A, 'd1', 1); old_row($tbl, 'd1', 'unpaid', 1);
+old_record($A, 'd2', 100); old_row($tbl, 'd2', 'paid', 100);
+old_record($A, 'd3', 0, true); old_row($tbl, 'd3', 'unpaid', 0);
+old_record($A, 'd4', 5);
+$GLOBALS['wpdb']->tables[$tbl]['d5'] = 'paid'; // row without a record
+foreach (['d1', 'd2', 'd3'] as $id) { old_record($B, $id, 1, 'd3' === $id); old_row($tblB, $id, 'unpaid', 1); }
+$GLOBALS['opts']['coinsnap_core_records_since'] = time();
+$n = InvoiceCheck::delete_all($A);
+$left = array_keys(array_filter($GLOBALS['opts'], function ($k) { return strpos($k, 'coinsnap_core_inv_') === 0; }, ARRAY_FILTER_USE_KEY));
+sort($left); $want = [rkey($B, 'd1'), rkey($B, 'd2'), rkey($B, 'd3'), ikey($B)]; sort($want);
+t('cu delete_all: none of this plugin\'s records or index remain, the other plugin\'s do', $want === $left);
+t('cu delete_all: returns the records removed', 4 === $n);
+t('cu delete_all: other options untouched', isset($GLOBALS['opts']['coinsnap_core_records_since']));
+t('cu delete_all: again removes nothing', 0 === InvoiceCheck::delete_all($A));
 
 // ---------- BTCPay key acceptance ----------
 $S = 'Store1';
@@ -881,6 +989,33 @@ $rl = ($GLOBALS['reg_log'] ?? '') . log_text($R);
 t('reg log is written', strpos($rl, 'webhook') !== false);
 $leaks = array_filter(array_unique($GLOBALS['reg_secrets']), function ($s) use ($rl) { return is_string($s) && strlen($s) >= 8 && strpos($rl, $s) !== false; });
 t('reg no secret in the log (' . count(array_unique($GLOBALS['reg_secrets'])) . ' secrets checked)', [] === $leaks && count($GLOBALS['reg_secrets']) > 20);
+
+// ---------- Registrar: daily clean-up of amount records ----------
+// ensure() calls InvoiceCheck::purge() on every outcome, at most once a day; purge() never changes ensure()'s result.
+reg_setup('coinsnap', $empty_list['coinsnap']);
+old_record($R, 'r1', 100); old_record($R, 'r2', 10);
+$r = Registrar::ensure($R);
+t('reg purge: ensure ok', true === $r['ok']);
+t('reg purge: old record removed, new kept', false === get_option(rkey($R, 'r1')) && is_array(get_option(rkey($R, 'r2'))));
+t('reg purge: transient set for a day', isset($GLOBALS['trans']['plugR_inv_purged']));
+old_record($R, 'r3', 100);
+Registrar::ensure($R);
+t('reg purge: not again the same day', is_array(get_option(rkey($R, 'r3'))));
+unset($GLOBALS['trans']['plugR_inv_purged']);
+$GLOBALS['opts']['plugR_settings'] = [];
+t('reg purge: on a failure as well', 'not configured' === Registrar::ensure($R)['reason'] && false === get_option(rkey($R, 'r3')));
+reg_setup('coinsnap', $empty_list['coinsnap']);
+$expect = Registrar::ensure($R);
+reg_setup('coinsnap', $empty_list['coinsnap']);
+$GLOBALS['wpdb']->throw_on = 'SHOW TABLES';
+$got = Registrar::ensure($R);
+t('reg purge: an exception in purge() does not change the result', true === $expect['ok'] && $expect === $got && is_secret(rec('coinsnap')['secret'] ?? null));
+reset_state();
+$expect = Registrar::ensure($R);
+reset_state();
+$GLOBALS['wpdb']->throw_on = 'SHOW TABLES';
+t('reg purge: an exception in purge() does not change a failure', $expect === Registrar::ensure($R) && 'not configured' === $expect['reason']);
+$GLOBALS['wpdb']->throw_on = '';
 
 echo "\n$pass passed, $fail failed (PHP " . PHP_VERSION . ")\n";
 exit($fail ? 1 : 0);

@@ -60,8 +60,30 @@ class Registrar {
 	 *               'API unavailable' or 'refused'. A reply that contains the secret, the saved secret
 	 *               or the API key gives 'refused'. status is the HTTP status of the answer that refused or
 	 *               could not be read, 0 for a network error or when nothing was refused.
+	 *               After the webhook, whatever the outcome, old amount records are removed with
+	 *               InvoiceCheck::purge() at most once a day; that never changes the result.
 	 */
 	public static function ensure( PluginInstance $instance, bool $force = false ): array {
+		$result = self::ensure_webhook( $instance, $force );
+		self::purge_daily( $instance );
+		return $result;
+	}
+
+	/** Runs InvoiceCheck::purge() once a day per plugin; a failure there stays there. */
+	private static function purge_daily( PluginInstance $instance ): void {
+		$key = $instance->get( 'menu_slug' ) . '_inv_purged';
+		if ( false !== get_transient( $key ) ) {
+			return;
+		}
+		set_transient( $key, 1, DAY_IN_SECONDS );
+		try {
+			InvoiceCheck::purge( $instance );
+		} catch ( \Throwable $e ) {
+			unset( $e ); // Old records stay until the next day; the webhook result is not affected.
+		}
+	}
+
+	private static function ensure_webhook( PluginInstance $instance, bool $force ): array {
 		$cfg = self::config( $instance );
 		if ( ! self::is_configured( $cfg ) ) {
 			return self::fail( $instance, self::NOT_CONFIGURED );

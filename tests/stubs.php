@@ -57,8 +57,25 @@ function resp(int $code, $body) { return ['code' => $code, 'body' => is_string($
 // Fake wpdb that understands the queries the core issues.
 class FakeWpdb {
     public $prefix = 'wp_'; public $tables = []; // table => [invoice_id => status]
+    public $created = []; // table => [invoice_id => 'Y-m-d H:i:s' created_at]; a row without one was created now
+    public $throw_on = ''; // a query containing this text throws, to test that a failure stays contained
     function prepare($q, ...$args) { foreach ($args as $a) { $q = preg_replace('/%s/', "'" . addslashes((string) $a) . "'", $q, 1); } return $q; }
+    private function created_at($t, $id) { return $this->created[$t][$id] ?? gmdate('Y-m-d H:i:s'); }
+    function get_col($q) {
+        if ('' !== $this->throw_on && strpos($q, $this->throw_on) !== false) { throw new RuntimeException("failing query: $q"); }
+        if (preg_match("/^SELECT payment_invoice_id FROM (\S+) WHERE payment_status = '([^']*)'$/", $q, $m)) {
+            return array_map('strval', array_keys(array_filter($this->tables[$m[1]] ?? [], function ($s) use ($m) { return $s === $m[2]; })));
+        }
+        if (preg_match("/^SELECT payment_invoice_id FROM (\S+) WHERE payment_status <> '([^']*)' AND created_at < '([^']*)'$/", $q, $m)) {
+            $ids = [];
+            foreach ($this->tables[$m[1]] ?? [] as $id => $s) { if ($s !== $m[2] && $this->created_at($m[1], $id) < $m[3]) { $ids[] = (string) $id; } }
+            return $ids;
+        }
+        if (preg_match("/^SELECT payment_invoice_id FROM (\S+)$/", $q, $m)) { return array_map('strval', array_keys($this->tables[$m[1]] ?? [])); }
+        throw new RuntimeException("unexpected get_col: $q");
+    }
     function get_var($q) {
+        if ('' !== $this->throw_on && strpos($q, $this->throw_on) !== false) { throw new RuntimeException("failing query: $q"); }
         if (preg_match("/^SHOW TABLES LIKE '([^']+)'/", $q, $m)) { return isset($this->tables[$m[1]]) ? $m[1] : null; }
         if (preg_match("/SELECT id FROM (\S+) WHERE payment_invoice_id = '([^']*)'/", $q, $m)) { return isset($this->tables[$m[1]][$m[2]]) ? '1' : null; }
         throw new RuntimeException("unexpected get_var: $q");
