@@ -26,6 +26,9 @@ if ( ! defined( 'ABSPATH' ) ) {
  */
 class WebhookHelper {
 
+    /** Log reason when the stored secret belongs to another store than the one in the settings. */
+    private const OTHER_STORE = 'secret for another store';
+
     /**
      * Verify Coinsnap webhook signature from php://input. Prefer check_request() in a REST route.
      *
@@ -33,6 +36,10 @@ class WebhookHelper {
      * @return bool True if signature is valid.
      */
     public static function verify_coinsnap_signature( PluginInstance $instance ): bool {
+        if ( self::secret_for_other_store( $instance, 'coinsnap' ) ) {
+            self::log( $instance, 'security', self::OTHER_STORE );
+            return false;
+        }
         $provider = new CoinsnapProvider( $instance );
         $ok       = $provider->verify_signature();
         if ( ! $ok ) {
@@ -48,6 +55,10 @@ class WebhookHelper {
      * @return bool True if signature is valid.
      */
     public static function verify_btcpay_signature( PluginInstance $instance ): bool {
+        if ( self::secret_for_other_store( $instance, 'btcpay' ) ) {
+            self::log( $instance, 'security', self::OTHER_STORE );
+            return false;
+        }
         $provider = new BTCPayProvider( $instance );
         $ok       = $provider->verify_signature();
         if ( ! $ok ) {
@@ -59,8 +70,9 @@ class WebhookHelper {
     /**
      * Check a webhook request's signature, for use as the REST route's permission_callback.
      *
-     * Reads the raw body from the request (not php://input), refuses an empty secret, and logs every
-     * rejection with a fixed reason ("bad signature", "stale timestamp"), at most 10 a minute.
+     * Reads the raw body from the request (not php://input), refuses an empty secret and a secret saved
+     * for another store than the one in the settings, and logs every rejection with a fixed reason
+     * ("bad signature", "stale timestamp", "secret for another store"), at most 10 a minute.
      *
      *     'permission_callback' => fn ( $r ) => WebhookHelper::check_request( $core, 'coinsnap', $r ),
      *
@@ -85,6 +97,10 @@ class WebhookHelper {
     }
 
     private static function check_request_once( PluginInstance $instance, string $provider, $request ): bool {
+        if ( self::secret_for_other_store( $instance, $provider ) ) {
+            self::log( $instance, 'security', self::OTHER_STORE );
+            return false;
+        }
         $body   = (string) $request->get_body();
         $secret = self::webhook_secret( $instance, $provider );
         if ( 'btcpay' === $provider ) {
@@ -109,6 +125,21 @@ class WebhookHelper {
         $option = get_option( $instance->webhook_key() );
         $key    = ( 'btcpay' === $provider ) ? 'btcpay' : 'coinsnap';
         return ( is_array( $option ) && ! empty( $option[ $key ]['secret'] ) ) ? (string) $option[ $key ]['secret'] : '';
+    }
+
+    /**
+     * Whether the stored secret was registered for another store than the one in the settings. A record
+     * without store_id (written before store_id existed) names no store and is not refused here.
+     */
+    private static function secret_for_other_store( PluginInstance $instance, string $provider ): bool {
+        $option = get_option( $instance->webhook_key() );
+        $key    = ( 'btcpay' === $provider ) ? 'btcpay' : 'coinsnap';
+        $bound  = ( is_array( $option ) && isset( $option[ $key ]['store_id'] ) && is_string( $option[ $key ]['store_id'] ) ) ? $option[ $key ]['store_id'] : '';
+        if ( '' === $bound ) {
+            return false;
+        }
+        $store = SettingsPage::get_settings_for( $instance )[ $key . '_store_id' ] ?? '';
+        return ! is_string( $store ) || $bound !== trim( $store );
     }
 
     /**

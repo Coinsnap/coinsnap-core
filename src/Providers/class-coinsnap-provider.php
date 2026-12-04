@@ -12,6 +12,7 @@ namespace CoinsnapCore\Providers;
 use CoinsnapCore\PluginInstance;
 use CoinsnapCore\Interfaces\PaymentProviderInterface;
 use CoinsnapCore\CoinsnapConstants;
+use CoinsnapCore\Webhook\Registrar;
 
 if ( ! defined( 'ABSPATH' ) ) {
 	exit;
@@ -154,28 +155,19 @@ class CoinsnapProvider implements PaymentProviderInterface {
 			return true; // Unknown, not missing: keep the stored webhook and secret.
 		}
 
-		$body          = (string) wp_remote_retrieve_body( $res );
-		$storeWebhooks = json_decode( $body, true );
+		$body = (string) wp_remote_retrieve_body( $res );
 
 		// Guide 6.15: Coinsnap's reply for a store without webhooks is exactly 400 {"message":"No webhooks found."}.
-		if ( 400 === $code && is_array( $storeWebhooks ) && isset( $storeWebhooks['message'] ) && 'No webhooks found.' === $storeWebhooks['message'] ) {
+		if ( Registrar::is_no_webhooks_reply( $code, $body ) ) {
 			return false;
 		}
 		if ( $code < 200 || $code >= 300 ) {
 			return true; // Not a readable list (401, 403, 429, other 4xx): unknown, not missing.
 		}
 
-		// A readable list: a JSON array (`{}` decodes to an empty array too, but is an object), every element an array with string id and url.
-		$readable = is_array( $storeWebhooks ) && '[' === substr( ltrim( $body ), 0, 1 );
-		if ( $readable ) {
-			foreach ( $storeWebhooks as $item ) {
-				if ( ! is_array( $item ) || ! isset( $item['id'], $item['url'] ) || ! is_string( $item['id'] ) || ! is_string( $item['url'] ) ) {
-					$readable = false;
-					break;
-				}
-			}
-		}
-		if ( $readable ) {
+		// A readable list: a JSON array (not `{}`), every element an array with string id and url.
+		$storeWebhooks = Registrar::readable_list( $body );
+		if ( null !== $storeWebhooks ) {
 
 			// Registered webhooks analysis.
 			foreach ( $storeWebhooks as $webhook ) {
@@ -273,7 +265,8 @@ class CoinsnapProvider implements PaymentProviderInterface {
 	 * @param int    $amount       Amount.
 	 * @param string $currency     Currency code.
 	 * @param array  $invoice_data Invoice data.
-	 * @return array { invoice_id: string, payment_url: string, expires_at?: int }
+	 * @return array { invoice_id: string, payment_url: string, details: array, expires_at?: int }; details are
+	 *               validated, not sanitized (see InvoiceMetadata::details()): a value that does not match is left out.
 	 */
 	public function create_invoice( int $form_id, int $amount, string $currency, array $invoice_data ): array {
 		$settings = $this->get_settings();
@@ -323,6 +316,13 @@ class CoinsnapProvider implements PaymentProviderInterface {
 		if ( '' !== $invoice['buyer_email'] ) {
 			$payload['buyerEmail'] = $invoice['buyer_email'];
 		}
+		$redirect = \CoinsnapCore\Util\InvoiceMetadata::redirect( $invoice_data );
+		if ( '' !== $redirect['url'] ) {
+			$payload['redirectUrl'] = $redirect['url'];
+		}
+		if ( null !== $redirect['automatic'] ) {
+			$payload['redirectAutomatically'] = $redirect['automatic'];
+		}
 
 		$args = array(
 			'method'  => 'POST',
@@ -364,6 +364,7 @@ class CoinsnapProvider implements PaymentProviderInterface {
 					return array(
 						'invoice_id'  => $invoice_id,
 						'payment_url' => $payment_url,
+						'details'     => \CoinsnapCore\Util\InvoiceMetadata::details( $body, $payment_url ),
 					);
 				}
 			}

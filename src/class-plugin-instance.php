@@ -51,6 +51,7 @@ class PluginInstance {
 			'plugin_icon_url'          => '',
 			'help_links'               => array(),
 			'source_column'            => 'source_id',
+			'webhook_events'           => array( 'New', 'Expired', 'Settled', 'Processing' ),
 		);
 	}
 

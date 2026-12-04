@@ -335,10 +335,11 @@ foreach (['/tests export-ignore', '/.gitignore export-ignore', '/.gitattributes 
     t(".gitattributes: $line", in_array($line, $attributes, true));
 }
 $bootstrap = (string) file_get_contents("$CORE/coinsnap-core.php");
-t('version 1.2.0 in the header', $REPO_VERSION === '1.2.0');
-t('version 1.2.0 registered', preg_match("/\\}\\s*\\)\\(\\s*'1\\.2\\.0',\\s*__FILE__,/", $bootstrap) === 1);
+// The release version is read from the header, so a bump needs no test change; the three places must agree.
+t('header version is a release at least 1.3.0', preg_match('/^\d+\.\d+\.\d+$/', $REPO_VERSION) === 1 && version_compare($REPO_VERSION, '1.3.0', '>='));
+t('header version registered', preg_match("/\\}\\s*\\)\\(\\s*'" . preg_quote($REPO_VERSION, '/') . "',\\s*__FILE__,/", $bootstrap) === 1);
 preg_match('/^##\s+(\S+)/m', (string) file_get_contents("$CORE/CHANGELOG.md"), $m);
-t('version 1.2.0 at the top of CHANGELOG.md', ($m[1] ?? null) === '1.2.0');
+t('header version at the top of CHANGELOG.md', ($m[1] ?? null) === $REPO_VERSION);
 
 echo "\n$pass passed, $fail failed (PHP " . PHP_VERSION . ")\n";
 exit($fail ? 1 : 0);

@@ -32,4 +32,5 @@ return array(
 	'Rest\\WebhookHelper'                   => 'Rest/class-webhook-helper',
 	'Webhook\\Signature'                    => 'Webhook/class-signature',
 	'Webhook\\InvoiceCheck'                 => 'Webhook/class-invoice-check',
+	'Webhook\\Registrar'                    => 'Webhook/class-registrar',
 );

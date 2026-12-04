@@ -100,6 +100,10 @@ class SettingsPage {
 	/**
 	 * Update settings for a plugin instance.
 	 *
+	 * In an admin request the option's sanitize callback (sanitize_for()) runs on the merged values: called with a
+	 * changed btcpay_host while the stored BTCPay key stays, that key is sent to the new host to be checked before
+	 * it is saved. Callers that must not send it there should clear btcpay_api_key in $data themselves.
+	 *
 	 * @param PluginInstance $inst Plugin instance.
 	 * @param array          $data New data to merge.
 	 */
@@ -311,7 +315,8 @@ class SettingsPage {
 	}
 
 	/**
-	 * Empty key fields keep the stored keys; a BTCPay key is never kept for a different server.
+	 * Empty key fields keep the stored keys; a BTCPay key is never kept for a different server
+	 * (hosts compared with same_host_form()).
 	 */
 	private static function keep_stored_keys( PluginInstance $inst, array $input, array $sanitized ): array {
 		$old = self::get_settings_for( $inst );
@@ -320,7 +325,7 @@ class SettingsPage {
 		}
 		if ( array_key_exists( 'btcpay_api_key', $input ) && '' === trim( (string) $input['btcpay_api_key'] ) ) {
 			$new_host = isset( $input['btcpay_host'] ) ? sanitize_url( (string) $input['btcpay_host'] ) : (string) ( $old['btcpay_host'] ?? '' );
-			$sanitized['btcpay_api_key'] = ( $new_host === (string) ( $old['btcpay_host'] ?? '' ) ) ? (string) ( $old['btcpay_api_key'] ?? '' ) : '';
+			$sanitized['btcpay_api_key'] = ( self::same_host_form( $new_host ) === self::same_host_form( (string) ( $old['btcpay_host'] ?? '' ) ) ) ? (string) ( $old['btcpay_api_key'] ?? '' ) : '';
 		}
 		return $sanitized;
 	}
@@ -384,6 +389,92 @@ class SettingsPage {
 		$btcpay_store = $sanitized['btcpay_store_id'] ?? $old['btcpay_store_id'];
 		delete_transient( $prefix . '_conn_' . md5( $btcpay_url . $btcpay_store ) );
 
+		$sanitized = self::check_btcpay_key( $inst, $input, $sanitized );
+
+		// Keys the form did not send keep their stored values.
+		$stored = get_option( $inst->option_key(), array() );
+		if ( ! is_array( $stored ) ) {
+			$stored = array();
+		}
+		$saved = array_merge( $stored, $sanitized );
+
+		// New credentials are tried at once: the webhook back-off after a refused request is cleared.
+		foreach ( array( 'payment_provider', 'coinsnap_api_base', 'coinsnap_store_id', 'coinsnap_api_key', 'btcpay_host', 'btcpay_store_id', 'btcpay_api_key' ) as $field ) {
+			if ( (string) ( $saved[ $field ] ?? $old[ $field ] ?? '' ) !== (string) ( $old[ $field ] ?? '' ) ) {
+				delete_transient( \CoinsnapCore\Webhook\Registrar::backoff_key( $inst ) );
+				break;
+			}
+		}
+		return $saved;
+	}
+
+	/**
+	 * BTCPay's answers to key checks in this request, by normalised host and key hash (never the key), so
+	 * WordPress's double sanitize on the first save asks BTCPay once.
+	 *
+	 * @var array<string, array|null>
+	 */
+	private static $key_checks = array();
+
+	/**
+	 * A BTCPay server URL for comparison: trimmed, scheme and host lower-case, one trailing slash dropped.
+	 */
+	private static function same_host_form( string $url ): string {
+		$url = trim( $url );
+		if ( preg_match( '#^([a-z][a-z0-9+.\-]*://)([^/?\#]*)(.*)$#is', $url, $m ) ) {
+			$url = strtolower( $m[1] . $m[2] ) . $m[3];
+		}
+		return ( '/' === substr( $url, -1 ) ) ? substr( $url, 0, -1 ) : $url;
+	}
+
+	/**
+	 * A BTCPay key is stored only together with a host that BTCPay at that host confirmed it for: BTCPay must
+	 * say the key has exactly the rights a key from the "Connect" wizard has (BTCPayAuthorizer::acceptable_key_store()),
+	 * for the store in the settings; with no store set, the key's store is taken. Checked whenever a non-empty key
+	 * would be stored and it differs from the stored key or the host differs from the stored host. When refused or
+	 * BTCPay can't be reached, btcpay_host, btcpay_store_id and btcpay_api_key all keep their stored values and a
+	 * settings error is added; the form's other fields are still saved. With no key field in the form and a new
+	 * host, the stored key is dropped (as for an empty key field) and never sent to the new host.
+	 */
+	private static function check_btcpay_key( PluginInstance $inst, array $input, array $sanitized ): array {
+		$old          = self::get_settings_for( $inst );
+		$old_key      = (string) $old['btcpay_api_key'];
+		$host         = (string) ( $sanitized['btcpay_host'] ?? $old['btcpay_host'] );
+		$host_changed = self::same_host_form( $host ) !== self::same_host_form( (string) $old['btcpay_host'] );
+		if ( ! array_key_exists( 'btcpay_api_key', $input ) ) {
+			if ( $host_changed ) {
+				$sanitized['btcpay_api_key'] = '';
+			}
+			return $sanitized;
+		}
+		$key = (string) ( $sanitized['btcpay_api_key'] ?? '' );
+		if ( '' === $key || ( $key === $old_key && ! $host_changed ) ) {
+			return $sanitized;
+		}
+
+		$memo = self::same_host_form( $host ) . '|' . hash( 'sha256', $key );
+		if ( ! array_key_exists( $memo, self::$key_checks ) ) {
+			self::$key_checks[ $memo ] = \CoinsnapCore\Auth\BTCPayAuthorizer::key_permissions( $host, $key );
+		}
+		$permissions = self::$key_checks[ $memo ];
+		$store       = null !== $permissions ? \CoinsnapCore\Auth\BTCPayAuthorizer::acceptable_key_store( $permissions ) : '';
+		$wanted      = (string) ( $sanitized['btcpay_store_id'] ?? $old['btcpay_store_id'] );
+		if ( '' !== $store && ( '' === $wanted || $store === $wanted ) ) {
+			$sanitized['btcpay_store_id'] = $store;
+			return $sanitized;
+		}
+
+		// The BTCPay connection stays as it was: the stored values are kept by the merge in sanitize_for().
+		unset( $sanitized['btcpay_host'], $sanitized['btcpay_store_id'], $sanitized['btcpay_api_key'] );
+		if ( function_exists( 'add_settings_error' ) ) {
+			add_settings_error(
+				$inst->option_key(),
+				'btcpay_api_key',
+				null === $permissions
+					? __( 'BTCPay Server could not be reached to check the API key. Nothing was changed.', 'coinsnap-core' )
+					: __( 'This BTCPay API key has more rights than the plugin needs, or not the ones it needs. Create it with the "Connect" button.', 'coinsnap-core' )
+			);
+		}
 		return $sanitized;
 	}
 

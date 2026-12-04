@@ -12,6 +12,7 @@ namespace CoinsnapCore\Providers;
 use CoinsnapCore\PluginInstance;
 use CoinsnapCore\Interfaces\PaymentProviderInterface;
 use CoinsnapCore\CoinsnapConstants;
+use CoinsnapCore\Webhook\Registrar;
 
 if ( ! defined( 'ABSPATH' ) ) {
 	exit;
@@ -151,19 +152,9 @@ class BTCPayProvider implements PaymentProviderInterface {
 				return true; // Not a readable list (401, 403, 429, any 4xx): unknown, not missing. BTCPay answers 200 [] for no webhooks.
 			}
 
-			$body          = (string) wp_remote_retrieve_body( $res );
-			$storeWebhooks = json_decode( $body, true );
-			// A readable list: a JSON array (`{}` decodes to an empty array too, but is an object), every element an array with string id and url.
-			$readable = is_array( $storeWebhooks ) && '[' === substr( ltrim( $body ), 0, 1 );
-			if ( $readable ) {
-				foreach ( $storeWebhooks as $item ) {
-					if ( ! is_array( $item ) || ! isset( $item['id'], $item['url'] ) || ! is_string( $item['id'] ) || ! is_string( $item['url'] ) ) {
-						$readable = false;
-						break;
-					}
-				}
-			}
-			if ( $readable ) {
+			// A readable list: a JSON array (not `{}`), every element an array with string id and url.
+			$storeWebhooks = Registrar::readable_list( (string) wp_remote_retrieve_body( $res ) );
+			if ( null !== $storeWebhooks ) {
 
 				// Registered webhooks analysis.
 				foreach ( $storeWebhooks as $webhook ) {
@@ -255,8 +246,10 @@ class BTCPayProvider implements PaymentProviderInterface {
 	 * @param int    $form_id      Form ID.
 	 * @param int    $amount       Amount.
 	 * @param string $currency     Currency code.
-	 * @param array  $invoice_data Invoice data.
-	 * @return array { invoice_id: string, payment_url: string, expires_at?: int }
+	 * @param array  $invoice_data Invoice data. 'with_details' => true also asks BTCPay for the payment
+	 *                             methods (one more GET) to fill details with the Lightning invoice and BIP21.
+	 * @return array { invoice_id: string, payment_url: string, details: array, expires_at?: int }; details are
+	 *               validated, not sanitized (see InvoiceMetadata::details()): a value that does not match is left out.
 	 */
 	public function create_invoice( int $form_id, int $amount, string $currency, array $invoice_data ): array {
 		$s       = $this->get_settings();
@@ -289,6 +282,13 @@ class BTCPayProvider implements PaymentProviderInterface {
 			'currency' => $currency,
 			'metadata' => $invoice['metadata'],
 		);
+		$redirect = \CoinsnapCore\Util\InvoiceMetadata::redirect( $invoice_data );
+		if ( '' !== $redirect['url'] ) {
+			$payload['checkout']['redirectURL'] = $redirect['url'];
+		}
+		if ( null !== $redirect['automatic'] ) {
+			$payload['checkout']['redirectAutomatically'] = $redirect['automatic'];
+		}
 
 		$args = array(
 			'method'  => 'POST',
@@ -316,9 +316,29 @@ class BTCPayProvider implements PaymentProviderInterface {
 				return array();
 			}
 			\CoinsnapCore\Webhook\InvoiceCheck::record( $this->instance, $invoice_id, (string) $api_amount, $currency );
+			$details = \CoinsnapCore\Util\InvoiceMetadata::details( $body, $payment_url );
+			// BTCPay's create reply has no Lightning invoice or BIP21: they come from the payment methods,
+			// fetched only when the caller asks. A failure here never fails the created invoice.
+			if ( ! empty( $invoice_data['with_details'] ) ) {
+				$pm_res = wp_remote_request(
+					$url . '/' . rawurlencode( $invoice_id ) . '/payment-methods',
+					array(
+						'method'  => 'GET',
+						'headers' => $args['headers'],
+						'timeout' => 20,
+					)
+				);
+				if ( ! is_wp_error( $pm_res ) && 200 === wp_remote_retrieve_response_code( $pm_res ) ) {
+					$methods = json_decode( wp_remote_retrieve_body( $pm_res ), true );
+					if ( is_array( $methods ) ) {
+						$details = \CoinsnapCore\Util\InvoiceMetadata::details_from_methods( $details, $methods );
+					}
+				}
+			}
 			return array(
 				'invoice_id'  => $invoice_id,
 				'payment_url' => $payment_url,
+				'details'     => $details,
 			);
 		}
 		return array();
