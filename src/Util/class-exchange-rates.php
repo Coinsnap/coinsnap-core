@@ -15,9 +15,25 @@ if ( ! defined( 'ABSPATH' ) ) {
 
 /**
  * Exchange rate fetching and payment validation utilities.
- * Uses Kraken public API for real-time BTC rates (no auth required).
+ * Uses Kraken public API for BTC rates (no auth required). The rates are kept for ten minutes and shared
+ * by every Coinsnap plugin on the site, so that rendering a form does not wait on Kraken.
  */
 class ExchangeRates {
+
+	/** Transient with the rates of the last successful request (also holds the last good rates for a minute after a failure). */
+	public const RATES_CACHE = 'coinsnap_core_rates';
+
+	/** Option (not autoloaded) with the last rates Kraken returned, used while Kraken does not answer. */
+	public const RATES_LAST_GOOD = 'coinsnap_core_rates_last';
+
+	/** Transient with the error code of a failed request when there are no earlier rates: no new request while it lasts. */
+	public const RATES_FAILED = 'coinsnap_core_rates_failed';
+
+	/** How long fetched rates are used, in seconds. */
+	public const RATES_TTL = 600;
+
+	/** How long after a failed request the next one waits, in seconds. */
+	public const RATES_RETRY = 60;
 
 	/** Kraken public ticker API. */
 	private const KRAKEN_URL = 'https://api.kraken.com/0/public/Ticker';
@@ -45,27 +61,60 @@ class ExchangeRates {
 	}
 
 	/**
-	 * Load exchange rates from Kraken.
+	 * Load BTC exchange rates: units of each currency per 1 BTC, keyed by lower-case currency code.
 	 *
-	 * Returns data in the same format as the old CoinGecko response for backward compatibility:
-	 * { result: true, data: { eur: { value: 12345.67 }, usd: { value: 67890.12 }, ... } }
-	 * Where 'value' = how many units of that currency per 1 BTC.
+	 * Rates are requested from Kraken at most once in RATES_TTL seconds per site. When a request fails,
+	 * the last rates Kraken returned are used and the next request waits RATES_RETRY seconds; without
+	 * earlier rates the error is returned, and repeated for RATES_RETRY seconds without a new request.
 	 *
-	 * @return array { result: bool, data?: array, error?: string }
+	 * @return array { result: true, data: array<string, array{value: float}> } or { result: false, error: string }
 	 */
 	public static function load_rates(): array {
+		$cached = get_transient( self::RATES_CACHE );
+		if ( is_array( $cached ) && array() !== $cached ) {
+			return array( 'result' => true, 'data' => $cached );
+		}
+
+		$failed = get_transient( self::RATES_FAILED );
+		if ( is_string( $failed ) && '' !== $failed ) {
+			return array( 'result' => false, 'error' => $failed );
+		}
+
+		$fresh = self::fetch_rates();
+		if ( is_array( $fresh ) ) {
+			set_transient( self::RATES_CACHE, $fresh, self::RATES_TTL );
+			update_option( self::RATES_LAST_GOOD, $fresh, false );
+			return array( 'result' => true, 'data' => $fresh );
+		}
+
+		$last = get_option( self::RATES_LAST_GOOD );
+		if ( is_array( $last ) && array() !== $last ) {
+			set_transient( self::RATES_CACHE, $last, self::RATES_RETRY );
+			return array( 'result' => true, 'data' => $last );
+		}
+
+		set_transient( self::RATES_FAILED, $fresh, self::RATES_RETRY );
+		return array( 'result' => false, 'error' => $fresh );
+	}
+
+	/**
+	 * Request the rates from Kraken.
+	 *
+	 * @return array|string The rates, or the error code ('ratesLoadingError', 'ratesListError').
+	 */
+	private static function fetch_rates() {
 		$pairs = implode( ',', array_values( self::KRAKEN_PAIRS ) );
 		$url   = self::KRAKEN_URL . '?pair=' . $pairs;
 
 		$response = HttpClient::request( 'GET', $url );
 
 		if ( isset( $response['error'] ) || ! isset( $response['status'] ) || 200 !== $response['status'] ) {
-			return array( 'result' => false, 'error' => 'ratesLoadingError' );
+			return 'ratesLoadingError';
 		}
 
 		$body = $response['body'];
 		if ( ! is_array( $body ) || ! empty( $body['error'] ) || empty( $body['result'] ) ) {
-			return array( 'result' => false, 'error' => 'ratesListError' );
+			return 'ratesListError';
 		}
 
 		$kraken_data = $body['result'];
@@ -94,10 +143,10 @@ class ExchangeRates {
 		}
 
 		if ( empty( $rates ) ) {
-			return array( 'result' => false, 'error' => 'ratesListError' );
+			return 'ratesListError';
 		}
 
-		return array( 'result' => true, 'data' => $rates );
+		return $rates;
 	}
 
 	/**
@@ -112,8 +161,13 @@ class ExchangeRates {
 	public static function check_payment_data( float $amount, string $currency, string $provider = 'coinsnap', string $mode = 'invoice' ): array {
 		// Coinsnap converts the amount itself, so its check needs no exchange rates: a rates
 		// service that is slow, down or rate-limited must not delay or change a Coinsnap payment.
-		$rate = null;
-		if ( 'coinsnap' !== $provider ) {
+		$rate  = null;
+		$rates = array( 'result' => false, 'data' => array() );
+		// SATS and BTC convert without a rate table; only the on-chain minimum (priced in EUR) needs one.
+		$fixed = array( 'SATS' => 0.00000001, 'BTC' => 1.0 );
+		if ( 'lightning' === $provider && isset( $fixed[ strtoupper( $currency ) ] ) ) {
+			$rate = $fixed[ strtoupper( $currency ) ];
+		} elseif ( 'coinsnap' !== $provider ) {
 			$rates = self::load_rates();
 
 			if ( ! $rates['result'] ) {
