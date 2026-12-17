@@ -47,7 +47,7 @@ The library is **not** a singleton. Every consuming plugin creates its own `Plug
 - **Webhook helper** with HMAC-SHA256 signature verification for both providers
 - **Transactions admin page** — searchable, sortable payment list with per-plugin filtering
 - **Logs admin page** with log level filtering and rotation (5 files × 5MB)
-- **Exchange rate utility** pulling live BTC rates from Kraken's public API (no auth, no rate limits)
+- **Exchange rate utility** pulling BTC rates from Kraken's public API (no auth), kept for ten minutes per site
 - **Shared payment DB table schema** via `dbDelta` — one call on activation and you're done
 - **WordPress coding standards throughout** — nonce verification, capability checks, output escaping, sanitized inputs
 
@@ -68,7 +68,7 @@ Coinsnap Core is **bundled inside** your plugin, not installed from the WordPres
 ```json
 {
   "repositories": [ { "type": "vcs", "url": "https://github.com/Coinsnap/coinsnap-core" } ],
-  "require": { "coinsnap/coinsnap-core": "1.3.0" }
+  "require": { "coinsnap/coinsnap-core": "1.4.0" }
 }
 ```
 
@@ -219,7 +219,7 @@ your-plugin/
 | `CoinsnapCore\Providers\BTCPayProvider` | BTCPay Server (self-hosted) implementation. |
 | `CoinsnapCore\Util\ProviderFactory` | Picks the right provider based on plugin settings. **This is the main entry point you'll use.** |
 | `CoinsnapCore\Util\HttpClient` | Thin wrapper around `wp_remote_request` that returns `{status, body, headers}`. |
-| `CoinsnapCore\Util\ExchangeRates` | Live BTC rates from Kraken + amount/minimum validation. |
+| `CoinsnapCore\Util\ExchangeRates` | BTC rates from Kraken, kept for ten minutes, + amount/minimum validation. |
 | `CoinsnapCore\Util\Logger` | Per-plugin file logger with rotation. |
 | `CoinsnapCore\Util\LogLevels` | Log level constants and helpers. |
 | `CoinsnapCore\Admin\SettingsPage` | Drop-in settings page renderer and registrar. |
@@ -645,7 +645,7 @@ Coinsnap publishes a separate WooCommerce gateway plugin — don't use `coinsnap
 Yes. Implement `CoinsnapCore\Interfaces\PaymentProviderInterface` in your own class, then override `ProviderFactory::create()` or fork it. The interface is deliberately thin.
 
 **Why Kraken for exchange rates?**
-Public, no auth, no rate limits, reliable uptime. If Kraken is down or rate-limited, `ExchangeRates::load_rates()` returns `{ result: false, error: 'ratesLoadingError' }` — your plugin should handle that gracefully.
+Public, no auth, reliable uptime. The rates are kept for ten minutes per site (1.4.0 and later), so a page with a payment form does not wait on Kraken. If Kraken is down or rate-limited, `ExchangeRates::load_rates()` returns the last rates it got and asks again a minute later; on a site that never got rates it returns `{ result: false, error: 'ratesLoadingError' }` — your plugin should handle that gracefully.
 
 **How do I test webhooks locally?**
 Run your dev site through ngrok, then set the `ngrok_url` setting value temporarily. `Registrar::url()` then puts that address in place of the site's home address in the webhook URL (`rest_url()` otherwise), and the next `Registrar::ensure()` moves your webhook there; set it back and run `ensure()` again afterwards. Plugins still on the older `CoinsnapProvider::register_webhook()` get the same override there (BTCPay's `register_webhook()` has none).

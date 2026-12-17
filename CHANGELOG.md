@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.4.0 - 2026-12-17
+
+Upgrade note for consuming plugins: no code change is needed. `ExchangeRates::get_currencies()`, `load_rates()` and `check_payment_data()` keep their signatures and return shapes. A plugin that kept its own rate cache can drop it.
+
+- New: `ExchangeRates::load_rates()` keeps the rates for ten minutes (`ExchangeRates::RATES_TTL`) in the transient `coinsnap_core_rates`, shared by every Coinsnap plugin on the site. Before, every call was a request to Kraken, also while a page with a payment form was rendered.
+- New: when Kraken does not answer or answers with an error, `load_rates()` returns the last rates Kraken returned (option `coinsnap_core_rates_last`, not autoloaded) and asks again after one minute (`ExchangeRates::RATES_RETRY`). On a site without earlier rates it returns the error as before (`ratesLoadingError`, `ratesListError`) and repeats it for one minute without a new request (transient `coinsnap_core_rates_failed`).
+- Change: `check_payment_data()` for `lightning` in `SATS` or `BTC` no longer loads the rate table: the rate is fixed (1e-8 and 1). The result is the same as before when Kraken answers; when it does not, the check now passes instead of returning `ratesLoadingError`. `bitcoin` (on-chain) still loads the rates, because its minimum is priced in EUR.
+
 ## 1.3.0 - 2026-12-03
 
 Upgrade note for consuming plugins: nothing changes for a plugin that does not use the new API. `check_webhook()`, `register_webhook()`, `create_invoice()` without the new keys (same single request as before), `check_request()` and `parse_webhook()` keep their arguments and results; the behaviour changes an existing plugin can notice are listed below under `Change:` and `Security:`. A plugin that adopts `Registrar::ensure()` should stop calling `check_webhook()` / `register_webhook()` and saving the secret itself, and must call `ensure()` only on a request by a user with `manage_options` (after checking the nonce): creating a webhook replaces the webhook secret, and the class does not check the capability itself so that cron or CLI code can decide for itself. `InvoiceCheck::delete_all()` and `Registrar` exist from 1.3.0 on; activation and uninstall code may run on an older copy (see 1.2.0), so check that the method exists before calling it there.
